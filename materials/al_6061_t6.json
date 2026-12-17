@@ -1,0 +1,28 @@
+{
+  "id": "al_6061_t6",
+  "name": "Aluminum 6061-T6",
+  "category": "metal",
+  "standard": "AA 6061-T6",
+  "density_g_cm3": 2.7,
+  "youngs_modulus_mpa": 68900.0,
+  "poissons_ratio": 0.33,
+  "yield_strength_mpa": 276.0,
+  "ultimate_strength_mpa": 310.0,
+  "hdt_c": null,
+  "hdt_load_mpa": null,
+  "print_anisotropy": null,
+  "cnc_cutting": {
+    "kc1_1_mpa": 800.0,
+    "mc": 0.25,
+    "kt_c_mpa": 1422.62,
+    "kr_c_mpa": 497.92,
+    "ka_c_mpa": 284.52,
+    "kr_over_kt": 0.35,
+    "ka_over_kt": 0.2,
+    "vc_m_per_min": 300.0,
+    "fz_mm": 0.1,
+    "rake_deg": 0.0
+  },
+  "source": "Mechanical properties: typical room-temperature AA 6061-T6 bar (ASM): E 68.9 GPa, nu 0.33, density 2.70 g/cm3, Sy 276 MPa, Su 310 MPa. kc1.1 = 800 MPa and mc = 0.25 from the Machining Doctor / ISCAR material group for SAE 6061. kt_c = kc1.1 * fz^(-mc) = 1422.6235 MPa at the recommended chip load and 0 degree rake; stored rounded to 0.01 MPa. kr_c and ka_c are kt_c times library ratios 0.35 and 0.2 for a generic carbide end mill (not identified Altintas coefficients). Recommended vc and fz are library starting values, not a process specification.",
+  "schema_version": "1.0.0"
+}

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "result.schema.json",
+  "title": "simcore study envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "study_type", "status", "limit_reached", "clash", "messages", "result"],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "study_type": { "type": "string" },
+    "status": { "enum": ["ok", "limit_reached", "clash", "clash+limit_reached", "error"] },
+    "limit_reached": { "type": "boolean" },
+    "clash": { "type": "boolean" },
+    "messages": { "type": "array", "items": { "type": "string" } },
+    "result": true
+  }
+}

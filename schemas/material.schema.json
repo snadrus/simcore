@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "material.schema.json",
+  "title": "simcore material card",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "name",
+    "category",
+    "standard",
+    "density_g_cm3",
+    "youngs_modulus_mpa",
+    "poissons_ratio",
+    "yield_strength_mpa",
+    "ultimate_strength_mpa",
+    "source"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "id": { "type": "string", "minLength": 1 },
+    "name": { "type": "string", "minLength": 1 },
+    "category": { "enum": ["polymer", "metal"] },
+    "standard": { "type": "string" },
+    "density_g_cm3": { "type": "number", "exclusiveMinimum": 0 },
+    "youngs_modulus_mpa": { "type": "number", "exclusiveMinimum": 0 },
+    "poissons_ratio": { "type": "number", "exclusiveMinimum": -1, "exclusiveMaximum": 0.5 },
+    "yield_strength_mpa": { "type": "number", "exclusiveMinimum": 0 },
+    "ultimate_strength_mpa": { "type": "number", "exclusiveMinimum": 0 },
+    "hdt_c": { "type": ["number", "null"] },
+    "hdt_load_mpa": { "type": ["number", "null"] },
+    "print_anisotropy": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "stiffness_z_over_xy",
+        "strength_z_over_xy",
+        "xy_youngs_modulus_mpa",
+        "z_youngs_modulus_mpa",
+        "xy_tensile_strength_mpa",
+        "z_tensile_strength_mpa"
+      ],
+      "properties": {
+        "stiffness_z_over_xy": { "type": "number", "exclusiveMinimum": 0 },
+        "strength_z_over_xy": { "type": "number", "exclusiveMinimum": 0 },
+        "xy_youngs_modulus_mpa": { "type": "number", "exclusiveMinimum": 0 },
+        "z_youngs_modulus_mpa": { "type": "number", "exclusiveMinimum": 0 },
+        "xy_tensile_strength_mpa": { "type": "number", "exclusiveMinimum": 0 },
+        "z_tensile_strength_mpa": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "cnc_cutting": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "kc1_1_mpa",
+        "mc",
+        "kt_c_mpa",
+        "kr_c_mpa",
+        "ka_c_mpa",
+        "kr_over_kt",
+        "ka_over_kt",
+        "vc_m_per_min",
+        "fz_mm",
+        "rake_deg"
+      ],
+      "properties": {
+        "kc1_1_mpa": { "type": "number", "exclusiveMinimum": 0 },
+        "mc": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 },
+        "kt_c_mpa": { "type": "number", "exclusiveMinimum": 0 },
+        "kr_c_mpa": { "type": "number" },
+        "ka_c_mpa": { "type": "number" },
+        "kr_over_kt": { "type": "number" },
+        "ka_over_kt": { "type": "number" },
+        "vc_m_per_min": { "type": "number", "exclusiveMinimum": 0 },
+        "fz_mm": { "type": "number", "exclusiveMinimum": 0 },
+        "rake_deg": { "type": "number" }
+      }
+    },
+    "source": { "type": "string", "minLength": 1 }
+  }
+}

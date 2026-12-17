@@ -1,0 +1,23 @@
+{
+  "id": "pla",
+  "name": "PLA (FDM, XY)",
+  "category": "polymer",
+  "standard": "Bambu Lab PLA Basic TDS V3.0",
+  "density_g_cm3": 1.24,
+  "youngs_modulus_mpa": 2580.0,
+  "poissons_ratio": 0.36,
+  "yield_strength_mpa": 35.0,
+  "ultimate_strength_mpa": 35.0,
+  "hdt_c": 57.0,
+  "hdt_load_mpa": 0.45,
+  "print_anisotropy": {
+    "stiffness_z_over_xy": 0.7984,
+    "strength_z_over_xy": 0.8857,
+    "xy_youngs_modulus_mpa": 2580.0,
+    "z_youngs_modulus_mpa": 2060.0,
+    "xy_tensile_strength_mpa": 35.0,
+    "z_tensile_strength_mpa": 31.0
+  },
+  "source": "XY/Z modulus and tensile strength, density, and HDT at 0.45 MPa from Bambu Lab PLA Basic TDS (printed bars). Poisson's ratio is a typical isotropic PLA literature value, not reported on that TDS. The TDS reports one tensile strength; it is used for both yield and ultimate because a distinct yield point is not published. Nominal simulation defaults, not a design allowable.",
+  "schema_version": "1.0.0"
+}

@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "kinematic_clash.schema.json",
+  "title": "Kinematic chain and clash study",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "study_type"],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "study_type": { "const": "kinematic_clash" },
+    "materials": { "type": "array", "items": { "$ref": "material.schema.json" } },
+    "chain": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "parent": { "type": ["string", "null"] },
+          "joint": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+              "type": {
+                "enum": ["revolute", "slider", "cylindrical", "planar", "ball", "screw", "gear"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "meshes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["link", "vertices_mm", "triangles"],
+        "properties": {
+          "link": { "type": "string", "minLength": 1 },
+          "vertices_mm": {
+            "type": "array",
+            "items": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+          },
+          "triangles": {
+            "type": "array",
+            "items": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "integer", "minimum": 0 } }
+          },
+          "face_tags": { "type": "array", "items": { "type": "integer" } }
+        }
+      }
+    },
+    "pairs": {
+      "type": "array",
+      "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string" } }
+    },
+    "bisect": {
+      "type": "object",
+      "required": ["kind", "moving", "fixed", "clear", "clash", "precision"],
+      "properties": {
+        "kind": { "enum": ["revolute", "slider"] },
+        "moving": { "type": "string" },
+        "fixed": { "type": "string" },
+        "origin_mm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+        "axis": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+        "clear": { "type": "number" },
+        "clash": { "type": "number" },
+        "precision": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "mechanism": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "crank_mm", "rod_mm", "angle_deg"],
+      "properties": {
+        "type": { "const": "crank_slider" },
+        "crank_mm": { "type": "number", "exclusiveMinimum": 0 },
+        "rod_mm": { "type": "number", "exclusiveMinimum": 0 },
+        "angle_deg": { "type": "number" }
+      }
+    }
+  }
+}

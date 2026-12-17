@@ -1,0 +1,17 @@
+[package]
+name = "simcore-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "simcore CLI: materials, studies, JSON-RPC stdio, oracles"
+readme = "../../README.md"
+
+[[bin]]
+name = "simcore"
+path = "src/main.rs"
+
+[dependencies]
+simcore = { path = "../simcore" }
+serde_json = { workspace = true }

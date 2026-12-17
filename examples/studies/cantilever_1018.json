@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0.0",
+  "study_type": "static_structural",
+  "material_id": "steel_1018",
+  "build_direction": "xy",
+  "solver": "skyline_ldlt",
+  "model": {
+    "kind": "cantilever_rect",
+    "length_mm": 100.0,
+    "width_mm": 10.0,
+    "height_mm": 10.0,
+    "load_n": 100.0,
+    "nx": 4,
+    "ny": 1,
+    "nz": 1,
+    "element": "t10"
+  },
+  "samples": [
+    { "name": "tip", "point_mm": [100.0, 0.0, 0.0] }
+  ]
+}

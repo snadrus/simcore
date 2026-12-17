@@ -1,0 +1,1005 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Versioned study documents. Every path returns a JSON envelope.
+//!
+//! `status` is `ok`, `limit_reached`, `clash`, `clash+limit_reached`, or
+//! `error`. A joint limit is never reported as a clash. Pair clearance is
+//! never reported as a limit.
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::collision::{self, TriangleMesh};
+use crate::error::{SimError, SimResult};
+use crate::fea::{
+    self, altintas_milling, bending_stress_mpa, cantilever_deflection, circular_section,
+    compare_lame, kienzle_turning, lame_stress, stress_at_point, ElementOrder, SolverKind,
+};
+use crate::jsonutil::{self, to_canonical};
+use crate::kinematics::{self, LinkInput};
+use crate::material::{self, BuildDirection, Material};
+use crate::units::{self, SCHEMA_VERSION};
+
+/// Run a study document and return canonical JSON, including failures.
+pub fn run_json(text: &str) -> String {
+    let value = match serde_json::from_str::<Value>(text) {
+        Ok(value) => value,
+        Err(err) => return finish(&error_envelope("", &format!("study json: {err}"))),
+    };
+    finish(&run_value(&value))
+}
+
+pub fn run_value(value: &Value) -> Value {
+    let study_type = value
+        .get("study_type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let ran = match study_type.as_str() {
+        "kinematic_clash" => run_kinematic(value),
+        "static_structural" => run_structural(value),
+        "cnc_cutting" => run_cnc(value),
+        "" => Err(SimError::new("study_type is required")),
+        other => Err(SimError::new(format!(
+            "unknown study_type '{other}', expected kinematic_clash, static_structural, or cnc_cutting"
+        ))),
+    };
+    match ran {
+        Ok(body) => body,
+        Err(err) => error_envelope(&study_type, &err.message),
+    }
+}
+
+fn finish(value: &Value) -> String {
+    match to_canonical(value) {
+        Ok(text) => text,
+        Err(err) => {
+            let fallback = error_envelope("", &err.message);
+            serde_json::to_string(&fallback).unwrap_or_else(|_| {
+                "{\"schema_version\":\"1.0.0\",\"status\":\"error\",\"messages\":[\"json serialize failed\"],\"result\":null}".into()
+            })
+        }
+    }
+}
+
+fn error_envelope(study_type: &str, message: &str) -> Value {
+    json!({
+        "clash": false,
+        "limit_reached": false,
+        "messages": [message],
+        "result": Value::Null,
+        "schema_version": SCHEMA_VERSION,
+        "status": "error",
+        "study_type": study_type,
+    })
+}
+
+fn envelope(
+    study_type: &str,
+    limit_reached: bool,
+    clash: bool,
+    messages: Vec<String>,
+    result: Value,
+) -> Value {
+    json!({
+        "clash": clash,
+        "limit_reached": limit_reached,
+        "messages": messages,
+        "result": result,
+        "schema_version": SCHEMA_VERSION,
+        "status": status_name(limit_reached, clash),
+        "study_type": study_type,
+    })
+}
+
+fn status_name(limit_reached: bool, clash: bool) -> &'static str {
+    match (limit_reached, clash) {
+        (false, false) => "ok",
+        (true, false) => "limit_reached",
+        (false, true) => "clash",
+        (true, true) => "clash+limit_reached",
+    }
+}
+
+fn check_version(version: &str) -> SimResult<()> {
+    if version == SCHEMA_VERSION {
+        Ok(())
+    } else {
+        Err(SimError::new(format!(
+            "schema_version {version} != {SCHEMA_VERSION}"
+        )))
+    }
+}
+
+fn validate_cards(cards: &[Material]) -> SimResult<()> {
+    if cards.is_empty() {
+        return Ok(());
+    }
+    material::library_with(cards.iter().cloned())?;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeshSpec {
+    link: String,
+    vertices_mm: Vec<[f64; 3]>,
+    triangles: Vec<[u32; 3]>,
+    #[serde(default)]
+    face_tags: Vec<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum BisectSpec {
+    Revolute {
+        moving: String,
+        fixed: String,
+        origin_mm: [f64; 3],
+        axis: [f64; 3],
+        clear: f64,
+        clash: f64,
+        precision: f64,
+    },
+    Slider {
+        moving: String,
+        fixed: String,
+        clear: f64,
+        clash: f64,
+        precision: f64,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum MechanismSpec {
+    CrankSlider {
+        crank_mm: f64,
+        rod_mm: f64,
+        angle_deg: f64,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KinematicStudy {
+    schema_version: String,
+    study_type: String,
+    #[serde(default)]
+    materials: Vec<Material>,
+    #[serde(default)]
+    chain: Vec<LinkInput>,
+    #[serde(default)]
+    meshes: Vec<MeshSpec>,
+    #[serde(default)]
+    pairs: Vec<[String; 2]>,
+    #[serde(default)]
+    bisect: Option<BisectSpec>,
+    #[serde(default)]
+    mechanism: Option<MechanismSpec>,
+}
+
+fn run_kinematic(value: &Value) -> SimResult<Value> {
+    let study: KinematicStudy = serde_json::from_value(value.clone())
+        .map_err(|err| SimError::new(format!("kinematic_clash: {err}")))?;
+    check_version(&study.schema_version)?;
+    if study.study_type != "kinematic_clash" {
+        return Err(SimError::new("study_type does not match kinematic_clash"));
+    }
+    validate_cards(&study.materials)?;
+    if study.chain.is_empty()
+        && study.mechanism.is_none()
+        && study.pairs.is_empty()
+        && study.bisect.is_none()
+    {
+        return Err(SimError::new(
+            "kinematic_clash needs a chain, a mechanism, a pair, or a bisection",
+        ));
+    }
+
+    let mut messages = Vec::new();
+    let mut limit_reached = false;
+    let chain = if study.chain.is_empty() {
+        None
+    } else {
+        let solved = kinematics::solve_chain(&study.chain)?;
+        limit_reached = solved.limit_reached;
+        Some(solved)
+    };
+
+    let mut meshes = std::collections::BTreeMap::<String, TriangleMesh>::new();
+    for spec in &study.meshes {
+        if spec.link.is_empty() || meshes.contains_key(&spec.link) {
+            return Err(SimError::new(format!(
+                "mesh link '{}' is empty or duplicated",
+                spec.link
+            )));
+        }
+        let mesh = TriangleMesh::new(
+            spec.vertices_mm.clone(),
+            spec.triangles.clone(),
+            spec.face_tags.clone(),
+        )?;
+        let placed = place_mesh(&mesh, &spec.link, chain.as_ref())?;
+        meshes.insert(spec.link.clone(), placed);
+    }
+
+    let mut clash = false;
+    let mut clearances = Vec::new();
+    for pair in &study.pairs {
+        let left = meshes.get(&pair[0]).ok_or_else(|| {
+            SimError::new(format!(
+                "clearance pair references unknown mesh '{}'",
+                pair[0]
+            ))
+        })?;
+        let right = meshes.get(&pair[1]).ok_or_else(|| {
+            SimError::new(format!(
+                "clearance pair references unknown mesh '{}'",
+                pair[1]
+            ))
+        })?;
+        let hit = collision::clearance(left, right)?;
+        clash |= hit.clash;
+        clearances.push(json!({
+            "a": pair[0],
+            "b": pair[1],
+            "clash": hit.clash,
+            "distance_mm": hit.distance_mm,
+            "point_a_mm": hit.point_a_mm,
+            "point_b_mm": hit.point_b_mm,
+            "tag_a": hit.tag_a,
+            "tag_b": hit.tag_b,
+        }));
+    }
+
+    let bisect = if let Some(spec) = &study.bisect {
+        let (moving_name, fixed_name) = match spec {
+            BisectSpec::Revolute { moving, fixed, .. }
+            | BisectSpec::Slider { moving, fixed, .. } => (moving, fixed),
+        };
+        // Bisection uses the stored local meshes. Chain frames are applied
+        // only to pair clearance, so a caller can sweep a joint without the
+        // posed angle baked into the mesh.
+        let moving = local_mesh(&study.meshes, moving_name)?;
+        let fixed = local_mesh(&study.meshes, fixed_name)?;
+        let hit = match spec {
+            BisectSpec::Revolute {
+                origin_mm,
+                axis,
+                clear,
+                clash: clash_sample,
+                precision,
+                ..
+            } => collision::bisect_revolute(
+                &moving,
+                &fixed,
+                *origin_mm,
+                *axis,
+                *clear,
+                *clash_sample,
+                *precision,
+            )?,
+            BisectSpec::Slider {
+                clear,
+                clash: clash_sample,
+                precision,
+                ..
+            } => collision::bisect_slider(&moving, &fixed, *clear, *clash_sample, *precision)?,
+        };
+        messages.push(
+            "bisection uses stored mesh coordinates and does not set the study clash flag".into(),
+        );
+        Some(json!({
+            "clash_at_value": hit.clash,
+            "clearance_at_value_mm": hit.clearance_at_value_mm,
+            "iterations": hit.iterations,
+            "precision": hit.precision,
+            "value": hit.value,
+        }))
+    } else {
+        None
+    };
+
+    let mechanism = if let Some(MechanismSpec::CrankSlider {
+        crank_mm,
+        rod_mm,
+        angle_deg,
+    }) = study.mechanism
+    {
+        let solved = kinematics::solve_crank_slider(crank_mm, rod_mm, angle_deg)?;
+        limit_reached |= solved.chain.limit_reached;
+        let closed = kinematics::crank_slider_x(crank_mm, rod_mm, units::deg_to_rad(angle_deg))?;
+        Some(json!({
+            "angle_deg": solved.angle_deg,
+            "closed_form_x_mm": closed,
+            "crank_pin_mm": solved.crank_pin_mm,
+            "limit_reached": solved.chain.limit_reached,
+            "rod_angle_deg": solved.rod_angle_deg,
+            "slider_x_mm": solved.slider_x_mm,
+        }))
+    } else {
+        None
+    };
+
+    let chain_json = match &chain {
+        Some(solved) => serde_json::to_value(solved)
+            .map_err(|err| SimError::new(format!("chain json: {err}")))?,
+        None => Value::Null,
+    };
+    Ok(envelope(
+        "kinematic_clash",
+        limit_reached,
+        clash,
+        messages,
+        json!({
+            "bisect": bisect,
+            "chain": chain_json,
+            "clearances": clearances,
+            "mechanism": mechanism,
+        }),
+    ))
+}
+
+fn local_mesh(meshes: &[MeshSpec], name: &str) -> SimResult<TriangleMesh> {
+    let spec = meshes
+        .iter()
+        .find(|mesh| mesh.link == name)
+        .ok_or_else(|| SimError::new(format!("bisection references unknown mesh '{name}'")))?;
+    TriangleMesh::new(
+        spec.vertices_mm.clone(),
+        spec.triangles.clone(),
+        spec.face_tags.clone(),
+    )
+}
+
+fn place_mesh(
+    mesh: &TriangleMesh,
+    link: &str,
+    chain: Option<&kinematics::ChainSolution>,
+) -> SimResult<TriangleMesh> {
+    let Some(chain) = chain else {
+        return Ok(mesh.clone());
+    };
+    if link == "world" {
+        return Ok(mesh.clone());
+    }
+    let state = chain
+        .links
+        .get(link)
+        .ok_or_else(|| SimError::new(format!("mesh link '{link}' is not in the chain")))?;
+    Ok(mesh.transformed(state.frame))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConstraintSpec {
+    node: usize,
+    dof: usize,
+    value_mm: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum StructuralModel {
+    CantileverRect {
+        length_mm: f64,
+        width_mm: f64,
+        height_mm: f64,
+        load_n: f64,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        element: String,
+    },
+    LameCylinder {
+        inner_r_mm: f64,
+        outer_r_mm: f64,
+        height_mm: f64,
+        pressure_mpa: f64,
+        nr: usize,
+        nth: usize,
+        nz: usize,
+        element: String,
+    },
+    Mesh {
+        nodes_mm: Vec<[f64; 3]>,
+        #[serde(default)]
+        t4: Vec<[u32; 4]>,
+        #[serde(default)]
+        t10: Vec<[u32; 10]>,
+        constraints: Vec<ConstraintSpec>,
+        forces_n: Vec<[f64; 3]>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct SampleSpec {
+    name: String,
+    point_mm: [f64; 3],
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StructuralStudy {
+    schema_version: String,
+    study_type: String,
+    material_id: String,
+    #[serde(default = "default_xy")]
+    build_direction: String,
+    #[serde(default = "default_solver_name")]
+    solver: String,
+    #[serde(default)]
+    materials: Vec<Material>,
+    #[serde(default)]
+    samples: Vec<SampleSpec>,
+    model: StructuralModel,
+}
+
+fn default_xy() -> String {
+    "xy".into()
+}
+
+fn default_solver_name() -> String {
+    "skyline_ldlt".into()
+}
+
+fn parse_order(text: &str) -> SimResult<ElementOrder> {
+    match text {
+        "t4" => Ok(ElementOrder::T4),
+        "t10" => Ok(ElementOrder::T10),
+        other => Err(SimError::new(format!(
+            "unknown element '{other}', expected t4 or t10"
+        ))),
+    }
+}
+
+fn parse_direction(text: &str) -> SimResult<BuildDirection> {
+    match text {
+        "xy" => Ok(BuildDirection::Xy),
+        "z" => Ok(BuildDirection::Z),
+        other => Err(SimError::new(format!(
+            "unknown build_direction '{other}', expected xy or z"
+        ))),
+    }
+}
+
+fn run_structural(value: &Value) -> SimResult<Value> {
+    let study: StructuralStudy = serde_json::from_value(value.clone())
+        .map_err(|err| SimError::new(format!("static_structural: {err}")))?;
+    check_version(&study.schema_version)?;
+    if study.study_type != "static_structural" {
+        return Err(SimError::new("study_type does not match static_structural"));
+    }
+    let library = material::library_with(study.materials.iter().cloned())?;
+    let mat = library
+        .get(&study.material_id)
+        .ok_or_else(|| SimError::new(format!("unknown material '{}'", study.material_id)))?;
+    let direction = parse_direction(&study.build_direction)?;
+    let props = mat.effective(direction);
+    let solver = SolverKind::parse(&study.solver)?;
+    let mut messages = Vec::new();
+    if mat.print_anisotropy.is_some() && direction == BuildDirection::Z {
+        messages.push(
+            "build_direction z scales modulus and strength by the card anisotropy ratios".into(),
+        );
+    }
+    if mat.category == material::MaterialCategory::Metal && direction == BuildDirection::Z {
+        messages.push("metal cards ignore build_direction".into());
+    }
+
+    let mut analytical = Value::Null;
+    let problem = match &study.model {
+        StructuralModel::CantileverRect {
+            length_mm,
+            width_mm,
+            height_mm,
+            load_n,
+            nx,
+            ny,
+            nz,
+            element,
+        } => {
+            let order = parse_order(element)?;
+            let problem = fea::cantilever_rect_problem(
+                *length_mm,
+                *width_mm,
+                *height_mm,
+                *load_n,
+                *nx,
+                *ny,
+                *nz,
+                props.youngs_modulus_mpa,
+                props.poissons_ratio,
+                props.yield_strength_mpa,
+                order,
+                solver,
+            )?;
+            (problem, Some((*length_mm, *width_mm, *height_mm, *load_n)))
+        }
+        StructuralModel::LameCylinder {
+            inner_r_mm,
+            outer_r_mm,
+            height_mm,
+            pressure_mpa,
+            nr,
+            nth,
+            nz,
+            element,
+        } => {
+            let order = parse_order(element)?;
+            let problem = fea::lame_quarter_problem(
+                *inner_r_mm,
+                *outer_r_mm,
+                *height_mm,
+                *pressure_mpa,
+                *nr,
+                *nth,
+                *nz,
+                props.youngs_modulus_mpa,
+                props.poissons_ratio,
+                props.yield_strength_mpa,
+                order,
+                solver,
+            )?;
+            (problem, None)
+        }
+        StructuralModel::Mesh {
+            nodes_mm,
+            t4,
+            t10,
+            constraints,
+            forces_n,
+        } => {
+            let problem = fea::FeaProblem {
+                nodes_mm: nodes_mm.clone(),
+                t4: t4.clone(),
+                t10: t10.clone(),
+                youngs_modulus_mpa: props.youngs_modulus_mpa,
+                poissons_ratio: props.poissons_ratio,
+                yield_strength_mpa: props.yield_strength_mpa,
+                constraints: constraints
+                    .iter()
+                    .map(|c| fea::Constraint {
+                        node: c.node,
+                        dof: c.dof,
+                        value_mm: c.value_mm,
+                    })
+                    .collect(),
+                forces_n: forces_n.clone(),
+                solver,
+            };
+            (problem, None)
+        }
+    };
+    let (problem, beam_dims) = problem;
+    let solved = fea::solve_fea(&problem)?;
+
+    if let Some((length, width, height, load)) = beam_dims {
+        let section = fea::rectangular_section(width, height, props.poissons_ratio)?;
+        let beam = cantilever_deflection(
+            load,
+            length,
+            props.youngs_modulus_mpa,
+            section,
+            props.poissons_ratio,
+        )?;
+        let tip = fea::node_nearest(&problem.nodes_mm, [length, 0.0, 0.0])
+            .ok_or_else(|| SimError::new("cantilever mesh has no tip node"))?;
+        let fea_tip = -solved.displacements_mm[tip][1];
+        let sigma = bending_stress_mpa(
+            load,
+            length,
+            length * 0.5,
+            height * 0.5,
+            section.inertia_mm4,
+        )?;
+        let sample = stress_at_point(&problem, &solved, [length * 0.5, height * 0.5, 0.0])?
+            .ok_or_else(|| SimError::new("midspan sample missed every element"))?;
+        analytical = json!({
+            "fea_midspan_sigma_xx_mpa": sample.stress_mpa[0],
+            "fea_tip_deflection_mm": fea_tip,
+            "midspan_bending_stress_mpa": sigma,
+            "timoshenko_tip_deflection_mm": beam.deflection_mm,
+            "tip_node": tip,
+        });
+    }
+    if let StructuralModel::LameCylinder {
+        inner_r_mm,
+        outer_r_mm,
+        pressure_mpa,
+        ..
+    } = &study.model
+    {
+        if *pressure_mpa > 0.0 {
+            let cmp = compare_lame(
+                &solved,
+                *inner_r_mm,
+                *outer_r_mm,
+                *pressure_mpa,
+                props.poissons_ratio,
+            )?;
+            let mid_r = 0.5 * (*inner_r_mm + *outer_r_mm);
+            let closed = lame_stress(
+                *inner_r_mm,
+                *outer_r_mm,
+                *pressure_mpa,
+                mid_r,
+                props.poissons_ratio,
+            )?;
+            analytical = json!({
+                "elements_used": cmp.elements_used,
+                "midwall_radius_mm": mid_r,
+                "midwall_sigma_r_mpa": closed.sigma_r_mpa,
+                "midwall_sigma_theta_mpa": closed.sigma_theta_mpa,
+                "worst_hoop_rel": cmp.worst_hoop_rel,
+                "worst_radial_over_p": cmp.worst_radial_over_p,
+            });
+        }
+    }
+
+    let mut samples = Vec::new();
+    for sample in &study.samples {
+        let stress = stress_at_point(&problem, &solved, sample.point_mm)?;
+        let nearest = fea::node_nearest(&problem.nodes_mm, sample.point_mm);
+        let displacement = nearest.map(|i| solved.displacements_mm[i]);
+        samples.push(json!({
+            "displacement_mm": displacement,
+            "name": sample.name,
+            "nearest_node": nearest,
+            "point_mm": sample.point_mm,
+            "stress": stress.map(|s| json!({
+                "elements": s.elements,
+                "principal_mpa": s.principal_mpa,
+                "stress_mpa": s.stress_mpa,
+                "von_mises_mpa": s.von_mises_mpa,
+            })),
+        }));
+    }
+
+    Ok(envelope(
+        "static_structural",
+        false,
+        false,
+        messages,
+        json!({
+            "analytical": analytical,
+            "build_direction": study.build_direction,
+            "displacements_mm": solved.displacements_mm,
+            "element_von_mises_mpa": solved.element_von_mises_mpa,
+            "material_id": study.material_id,
+            "max_displacement_mm": solved.max_displacement_mm,
+            "max_principal_mpa": solved.max_principal_mpa,
+            "max_von_mises_mpa": solved.max_von_mises_mpa,
+            "min_principal_mpa": solved.min_principal_mpa,
+            "min_safety_factor": solved.min_safety_factor,
+            "n_equations": solved.n_equations,
+            "n_nodes": problem.nodes_mm.len(),
+            "nodal_principal_mpa": solved.nodal_principal_mpa,
+            "nodal_von_mises_mpa": solved.nodal_von_mises_mpa,
+            "reactions_n": solved.reactions_n,
+            "relative_residual": solved.relative_residual,
+            "samples": samples,
+            "solver": solved.solver.name(),
+            "youngs_modulus_mpa": props.youngs_modulus_mpa,
+            "yield_strength_mpa": props.yield_strength_mpa,
+        }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CncStudy {
+    schema_version: String,
+    study_type: String,
+    material_id: String,
+    operation: String,
+    #[serde(default)]
+    materials: Vec<Material>,
+    #[serde(default)]
+    chip_width_mm: Option<f64>,
+    #[serde(default)]
+    chip_thickness_mm: Option<f64>,
+    #[serde(default)]
+    rake_deg: Option<f64>,
+    #[serde(default)]
+    vc_m_per_min: Option<f64>,
+    #[serde(default)]
+    diameter_mm: Option<f64>,
+    #[serde(default)]
+    flutes: Option<u32>,
+    #[serde(default)]
+    ap_mm: Option<f64>,
+    #[serde(default)]
+    ae_mm: Option<f64>,
+    #[serde(default)]
+    fz_mm: Option<f64>,
+    #[serde(default)]
+    rpm: Option<f64>,
+    #[serde(default)]
+    samples: Option<u32>,
+    #[serde(default)]
+    stickout_mm: Option<f64>,
+    #[serde(default)]
+    kc1_1_mpa: Option<f64>,
+    #[serde(default)]
+    mc: Option<f64>,
+    #[serde(default)]
+    kt_c_mpa: Option<f64>,
+    #[serde(default)]
+    kr_c_mpa: Option<f64>,
+    #[serde(default)]
+    ka_c_mpa: Option<f64>,
+}
+
+fn run_cnc(value: &Value) -> SimResult<Value> {
+    let study: CncStudy = serde_json::from_value(value.clone())
+        .map_err(|err| SimError::new(format!("cnc_cutting: {err}")))?;
+    check_version(&study.schema_version)?;
+    if study.study_type != "cnc_cutting" {
+        return Err(SimError::new("study_type does not match cnc_cutting"));
+    }
+    let library = material::library_with(study.materials.iter().cloned())?;
+    let mat = library
+        .get(&study.material_id)
+        .ok_or_else(|| SimError::new(format!("unknown material '{}'", study.material_id)))?;
+    let card = mat.cnc_cutting.as_ref();
+    let mut messages = Vec::new();
+    let mut result = serde_json::Map::new();
+    result.insert("material_id".into(), json!(study.material_id));
+    result.insert("operation".into(), json!(study.operation));
+
+    let lateral = match study.operation.as_str() {
+        "turning" => {
+            let kc1 = study
+                .kc1_1_mpa
+                .or_else(|| card.map(|c| c.kc1_1_mpa))
+                .ok_or_else(|| SimError::new("turning needs kc1_1_mpa on the card or the study"))?;
+            let mc = study
+                .mc
+                .or_else(|| card.map(|c| c.mc))
+                .ok_or_else(|| SimError::new("turning needs mc on the card or the study"))?;
+            let width = required("chip_width_mm", study.chip_width_mm)?;
+            let thickness = required("chip_thickness_mm", study.chip_thickness_mm)?;
+            let rake = study
+                .rake_deg
+                .or_else(|| card.map(|c| c.rake_deg))
+                .unwrap_or(0.0);
+            let vc = study
+                .vc_m_per_min
+                .or_else(|| card.map(|c| c.vc_m_per_min))
+                .ok_or_else(|| SimError::new("turning needs vc_m_per_min"))?;
+            let diameter = required("diameter_mm", study.diameter_mm)?;
+            let cut = kienzle_turning(kc1, mc, width, thickness, rake, vc, diameter)?;
+            result.insert("diameter_mm".into(), json!(diameter));
+            result.insert("force_c_n".into(), json!(cut.force_c_n));
+            result.insert("kc_mpa".into(), json!(cut.kc_mpa));
+            result.insert("power_w".into(), json!(cut.power_w));
+            result.insert("rake_deg".into(), json!(rake));
+            result.insert("torque_n_mm".into(), json!(cut.torque_n_mm));
+            result.insert("vc_m_per_min".into(), json!(vc));
+            messages.push(
+                "turning stick-out uses Fc as a lateral cantilever load on a circular shank".into(),
+            );
+            (cut.force_c_n, diameter)
+        }
+        "milling" => {
+            let kt = study
+                .kt_c_mpa
+                .or_else(|| card.map(|c| c.kt_c_mpa))
+                .ok_or_else(|| SimError::new("milling needs kt_c_mpa on the card or the study"))?;
+            let kr = study
+                .kr_c_mpa
+                .or_else(|| card.map(|c| c.kr_c_mpa))
+                .ok_or_else(|| SimError::new("milling needs kr_c_mpa on the card or the study"))?;
+            let ka = study
+                .ka_c_mpa
+                .or_else(|| card.map(|c| c.ka_c_mpa))
+                .ok_or_else(|| SimError::new("milling needs ka_c_mpa on the card or the study"))?;
+            let diameter = required("diameter_mm", study.diameter_mm)?;
+            let flutes = study
+                .flutes
+                .ok_or_else(|| SimError::new("milling needs flutes"))?;
+            let ap = required("ap_mm", study.ap_mm)?;
+            let ae = required("ae_mm", study.ae_mm)?;
+            let fz = required("fz_mm", study.fz_mm)?;
+            let rpm = required("rpm", study.rpm)?;
+            let samples = study.samples.unwrap_or(720);
+            let cut = altintas_milling(kt, kr, ka, diameter, flutes, ap, ae, fz, rpm, samples)?;
+            result.insert("ae_mm".into(), json!(ae));
+            result.insert("ap_mm".into(), json!(ap));
+            result.insert("diameter_mm".into(), json!(diameter));
+            result.insert("flutes".into(), json!(flutes));
+            result.insert("fz_mm".into(), json!(fz));
+            result.insert("mean_axial_n".into(), json!(cut.mean_axial_n));
+            result.insert("mean_tangential_n".into(), json!(cut.mean_tangential_n));
+            result.insert("peak_lateral_n".into(), json!(cut.peak_lateral_n));
+            result.insert("power_w".into(), json!(cut.power_w));
+            result.insert("rpm".into(), json!(rpm));
+            result.insert("samples".into(), json!(cut.samples));
+            result.insert("torque_n_mm".into(), json!(cut.torque_n_mm));
+            result.insert("vc_m_per_min".into(), json!(cut.vc_m_per_min));
+            messages.push(
+                "milling stick-out uses the peak lateral resultant on a circular shank".into(),
+            );
+            (cut.peak_lateral_n, diameter)
+        }
+        other => {
+            return Err(SimError::new(format!(
+                "unknown operation '{other}', expected turning or milling"
+            )))
+        }
+    };
+    result.insert("stickout_load_n".into(), json!(lateral.0));
+
+    if let Some(stickout) = study.stickout_mm {
+        let (force, diameter) = lateral;
+        let section = circular_section(diameter, mat.poissons_ratio)?;
+        let beam = cantilever_deflection(
+            force,
+            stickout,
+            mat.youngs_modulus_mpa,
+            section,
+            mat.poissons_ratio,
+        )?;
+        let safety = if beam.root_bending_stress_mpa > 1e-9 {
+            Some(mat.yield_strength_mpa / beam.root_bending_stress_mpa)
+        } else {
+            None
+        };
+        result.insert(
+            "deflection_bending_mm".into(),
+            json!(beam.deflection_bending_mm),
+        );
+        result.insert("deflection_mm".into(), json!(beam.deflection_mm));
+        result.insert(
+            "deflection_shear_mm".into(),
+            json!(beam.deflection_shear_mm),
+        );
+        result.insert(
+            "root_bending_stress_mpa".into(),
+            json!(beam.root_bending_stress_mpa),
+        );
+        result.insert("safety_factor".into(), json!(safety));
+        result.insert("stickout_mm".into(), json!(stickout));
+    }
+
+    Ok(envelope(
+        "cnc_cutting",
+        false,
+        false,
+        messages,
+        Value::Object(result),
+    ))
+}
+
+fn required(name: &str, value: Option<f64>) -> SimResult<f64> {
+    value.ok_or_else(|| SimError::new(format!("{name} is required")))
+}
+
+pub fn materials_json() -> SimResult<String> {
+    jsonutil::to_canonical(&material::materials_json_value())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crank_slider_study_matches_the_closed_form_and_repeats() {
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "kinematic_clash",
+            "mechanism": {"type": "crank_slider", "crank_mm": 30.0, "rod_mm": 80.0, "angle_deg": 0.0}
+        }"#;
+        let a = run_json(text);
+        let b = run_json(text);
+        assert_eq!(a, b);
+        let value: Value = serde_json::from_str(&a).unwrap();
+        assert_eq!(value["status"], "ok");
+        assert_eq!(value["clash"], false);
+        assert_eq!(value["limit_reached"], false);
+        let x = value["result"]["mechanism"]["slider_x_mm"]
+            .as_f64()
+            .unwrap();
+        assert!((x - 110.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn limit_and_clash_stay_distinct_in_the_envelope() {
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "kinematic_clash",
+            "chain": [
+                {"id": "ground"},
+                {"id": "flap", "parent": "ground", "joint": {
+                    "type": "revolute", "origin_mm": [0,0,0], "axis": [0,0,1],
+                    "angle_deg": 120, "min_deg": 0, "max_deg": 90
+                }}
+            ]
+        }"#;
+        let value: Value = serde_json::from_str(&run_json(text)).unwrap();
+        assert_eq!(value["status"], "limit_reached");
+        assert_eq!(value["limit_reached"], true);
+        assert_eq!(value["clash"], false);
+
+        let clash = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "kinematic_clash",
+            "meshes": [
+                {"link": "a", "vertices_mm": [[0,0,0],[1,0,0],[0,1,0]], "triangles": [[0,1,2]]},
+                {"link": "b", "vertices_mm": [[0.2,0.2,-1],[0.2,0.2,1],[0.8,0.2,0]], "triangles": [[0,1,2]]}
+            ],
+            "pairs": [["a", "b"]]
+        }"#;
+        let value: Value = serde_json::from_str(&run_json(clash)).unwrap();
+        assert_eq!(value["status"], "clash");
+        assert_eq!(value["limit_reached"], false);
+        assert_eq!(value["clash"], true);
+    }
+
+    #[test]
+    fn unknown_study_and_bad_version_are_errors() {
+        let bad = run_json("{\"schema_version\":\"1.0.0\",\"study_type\":\"nope\"}");
+        let value: Value = serde_json::from_str(&bad).unwrap();
+        assert_eq!(value["status"], "error");
+        let bad = run_json("{\"schema_version\":\"9.9.9\",\"study_type\":\"kinematic_clash\",\"chain\":[{\"id\":\"ground\"}]}");
+        let value: Value = serde_json::from_str(&bad).unwrap();
+        assert_eq!(value["status"], "error");
+    }
+
+    #[test]
+    fn turning_stickout_uses_the_aluminum_card() {
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "cnc_cutting",
+            "material_id": "al_6061_t6",
+            "operation": "turning",
+            "chip_width_mm": 2.0,
+            "chip_thickness_mm": 0.1,
+            "diameter_mm": 10.0,
+            "stickout_mm": 40.0
+        }"#;
+        let value: Value = serde_json::from_str(&run_json(text)).unwrap();
+        assert_eq!(value["status"], "ok");
+        let force = value["result"]["force_c_n"].as_f64().unwrap();
+        let expected = 800.0 * 0.1_f64.powf(0.75) * 2.0;
+        assert!((force - expected).abs() / expected < 1e-9);
+        assert!(value["result"]["deflection_mm"].as_f64().unwrap() > 0.0);
+        assert!(value["result"]["safety_factor"].as_f64().unwrap() > 1.0);
+    }
+
+    #[test]
+    fn coarse_cantilever_study_is_deterministic() {
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "static_structural",
+            "material_id": "steel_1018",
+            "solver": "skyline_ldlt",
+            "model": {
+                "kind": "cantilever_rect",
+                "length_mm": 100.0,
+                "width_mm": 10.0,
+                "height_mm": 10.0,
+                "load_n": 100.0,
+                "nx": 2,
+                "ny": 1,
+                "nz": 1,
+                "element": "t10"
+            }
+        }"#;
+        let a = run_json(text);
+        let b = run_json(text);
+        assert_eq!(a, b);
+        let value: Value = serde_json::from_str(&a).unwrap();
+        assert_eq!(value["status"], "ok");
+        assert!(value["result"]["relative_residual"].as_f64().unwrap() < 1e-8);
+        assert!(value["result"]["n_nodes"].as_u64().unwrap() > 8);
+        assert!(
+            value["result"]["analytical"]["timoshenko_tip_deflection_mm"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert!(value["result"]["min_safety_factor"].as_f64().unwrap() > 0.0);
+    }
+}

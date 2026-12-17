@@ -1,0 +1,28 @@
+{
+  "id": "ti_6al_4v",
+  "name": "Titanium Ti-6Al-4V, annealed",
+  "category": "metal",
+  "standard": "UNS R56400 Grade 5 annealed",
+  "density_g_cm3": 4.43,
+  "youngs_modulus_mpa": 113800.0,
+  "poissons_ratio": 0.342,
+  "yield_strength_mpa": 880.0,
+  "ultimate_strength_mpa": 950.0,
+  "hdt_c": null,
+  "hdt_load_mpa": null,
+  "print_anisotropy": null,
+  "cnc_cutting": {
+    "kc1_1_mpa": 2110.0,
+    "mc": 0.22,
+    "kt_c_mpa": 4078.58,
+    "kr_c_mpa": 2039.29,
+    "ka_c_mpa": 1019.65,
+    "kr_over_kt": 0.5,
+    "ka_over_kt": 0.25,
+    "vc_m_per_min": 45.0,
+    "fz_mm": 0.05,
+    "rake_deg": 0.0
+  },
+  "source": "Mechanical properties: typical annealed Ti-6Al-4V (ASM): E 113.8 GPa, nu 0.342, density 4.43 g/cm3, Sy 880 MPa, Su 950 MPa. kc1.1 = 2110 MPa and mc = 0.22 from the Machining Doctor / ISCAR group for Ti-6Al-4V. Catalogue kc values for this alloy disagree by tens of percent; do not mix kc1.1 and mc from different sources. kt_c = kc1.1 * fz^(-mc) = 4078.5806 MPa at the recommended chip load and 0 degree rake; stored rounded to 0.01 MPa. kr_c and ka_c are kt_c times library ratios 0.5 and 0.25 for a generic carbide end mill (not identified Altintas coefficients). Recommended vc and fz are library starting values, not a process specification.",
+  "schema_version": "1.0.0"
+}

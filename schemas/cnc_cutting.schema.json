@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cnc_cutting.schema.json",
+  "title": "CNC cutting load and stick-out study",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "study_type", "material_id", "operation"],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "study_type": { "const": "cnc_cutting" },
+    "material_id": { "type": "string", "minLength": 1 },
+    "operation": { "enum": ["turning", "milling"] },
+    "materials": { "type": "array", "items": { "$ref": "material.schema.json" } },
+    "chip_width_mm": { "type": "number", "exclusiveMinimum": 0 },
+    "chip_thickness_mm": { "type": "number", "exclusiveMinimum": 0 },
+    "rake_deg": { "type": "number" },
+    "vc_m_per_min": { "type": "number", "exclusiveMinimum": 0 },
+    "diameter_mm": { "type": "number", "exclusiveMinimum": 0 },
+    "flutes": { "type": "integer", "minimum": 1 },
+    "ap_mm": { "type": "number", "exclusiveMinimum": 0 },
+    "ae_mm": { "type": "number", "exclusiveMinimum": 0 },
+    "fz_mm": { "type": "number", "exclusiveMinimum": 0 },
+    "rpm": { "type": "number", "exclusiveMinimum": 0 },
+    "samples": { "type": "integer", "minimum": 1 },
+    "stickout_mm": { "type": "number", "exclusiveMinimum": 0 },
+    "kc1_1_mpa": { "type": "number", "exclusiveMinimum": 0 },
+    "mc": { "type": "number" },
+    "kt_c_mpa": { "type": "number" },
+    "kr_c_mpa": { "type": "number" },
+    "ka_c_mpa": { "type": "number" }
+  }
+}

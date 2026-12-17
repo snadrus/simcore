@@ -1,0 +1,10 @@
+{
+  "schema_version": "1.0.0",
+  "study_type": "cnc_cutting",
+  "material_id": "al_6061_t6",
+  "operation": "turning",
+  "chip_width_mm": 2.0,
+  "chip_thickness_mm": 0.1,
+  "diameter_mm": 10.0,
+  "stickout_mm": 40.0
+}

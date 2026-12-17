@@ -1,0 +1,12 @@
+simcore
+Copyright 2026 simcore contributors
+
+This product is dual-licensed under the MIT License and the Apache License,
+Version 2.0. You may use it under either license.
+
+Third-party crates are MIT, Apache-2.0, BSD, MPL-2.0, or the Unicode license
+used by unicode-ident (a serde dependency). scripts/license_audit.py enforces
+that set and rejects GPL, LGPL, AGPL, and SSPL.
+
+Material cards in materials/ are nominal simulation defaults with their sources
+recorded on each card. They are not design allowables.

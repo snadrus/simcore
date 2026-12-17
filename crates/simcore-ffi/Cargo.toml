@@ -1,0 +1,19 @@
+[package]
+name = "simcore-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Static C ABI for simcore"
+readme = "../../README.md"
+
+[lib]
+name = "simcore_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+simcore = { path = "../simcore" }
+
+[build-dependencies]
+cbindgen = "0.28"

@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "static_structural.schema.json",
+  "title": "Static linear-elastic study",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "study_type", "material_id", "model"],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "study_type": { "const": "static_structural" },
+    "material_id": { "type": "string", "minLength": 1 },
+    "build_direction": { "enum": ["xy", "z"] },
+    "solver": { "enum": ["skyline_ldlt", "pcg_jacobi", "pcg_ssor"] },
+    "materials": { "type": "array", "items": { "$ref": "material.schema.json" } },
+    "samples": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "point_mm"],
+        "properties": {
+          "name": { "type": "string" },
+          "point_mm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+        }
+      }
+    },
+    "model": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "length_mm", "width_mm", "height_mm", "load_n", "nx", "ny", "nz", "element"],
+          "properties": {
+            "kind": { "const": "cantilever_rect" },
+            "length_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "width_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "load_n": { "type": "number" },
+            "nx": { "type": "integer", "minimum": 1 },
+            "ny": { "type": "integer", "minimum": 1 },
+            "nz": { "type": "integer", "minimum": 1 },
+            "element": { "enum": ["t4", "t10"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "inner_r_mm", "outer_r_mm", "height_mm", "pressure_mpa", "nr", "nth", "nz", "element"],
+          "properties": {
+            "kind": { "const": "lame_cylinder" },
+            "inner_r_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "outer_r_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "height_mm": { "type": "number", "exclusiveMinimum": 0 },
+            "pressure_mpa": { "type": "number" },
+            "nr": { "type": "integer", "minimum": 1 },
+            "nth": { "type": "integer", "minimum": 1 },
+            "nz": { "type": "integer", "minimum": 1 },
+            "element": { "enum": ["t4", "t10"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "nodes_mm", "constraints", "forces_n"],
+          "properties": {
+            "kind": { "const": "mesh" },
+            "nodes_mm": { "type": "array" },
+            "t4": { "type": "array" },
+            "t10": { "type": "array" },
+            "constraints": { "type": "array" },
+            "forces_n": { "type": "array" }
+          }
+        }
+      ]
+    }
+  }
+}

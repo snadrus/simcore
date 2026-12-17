@@ -1,0 +1,10 @@
+{
+  "schema_version": "1.0.0",
+  "study_type": "kinematic_clash",
+  "mechanism": {
+    "type": "crank_slider",
+    "crank_mm": 30.0,
+    "rod_mm": 80.0,
+    "angle_deg": 40.0
+  }
+}

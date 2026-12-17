@@ -1,0 +1,28 @@
+{
+  "id": "steel_4140",
+  "name": "AISI 4140 Alloy Steel, annealed",
+  "category": "metal",
+  "standard": "AISI 4140 annealed / 42CrMo4",
+  "density_g_cm3": 7.85,
+  "youngs_modulus_mpa": 205000.0,
+  "poissons_ratio": 0.29,
+  "yield_strength_mpa": 415.0,
+  "ultimate_strength_mpa": 655.0,
+  "hdt_c": null,
+  "hdt_load_mpa": null,
+  "print_anisotropy": null,
+  "cnc_cutting": {
+    "kc1_1_mpa": 1775.0,
+    "mc": 0.24,
+    "kt_c_mpa": 3360.28,
+    "kr_c_mpa": 1680.14,
+    "ka_c_mpa": 940.88,
+    "kr_over_kt": 0.5,
+    "ka_over_kt": 0.28,
+    "vc_m_per_min": 110.0,
+    "fz_mm": 0.07,
+    "rake_deg": 0.0
+  },
+  "source": "Mechanical properties: typical annealed 4140 (ASM, about 200 HB): E 205 GPa, nu 0.29, density 7.85 g/cm3, Sy 415 MPa, Su 655 MPa. Condition is annealed so it matches kc1.1 = 1775 MPa and mc = 0.24 from the Machining Doctor table for SAE 4140 / 42CrMo4. Quenched-and-tempered 4140 is stronger and needs higher cutting coefficients. kt_c = kc1.1 * fz^(-mc) = 3360.2751 MPa at the recommended chip load and 0 degree rake; stored rounded to 0.01 MPa. kr_c and ka_c are kt_c times library ratios 0.5 and 0.28 for a generic carbide end mill (not identified Altintas coefficients). Recommended vc and fz are library starting values, not a process specification.",
+  "schema_version": "1.0.0"
+}

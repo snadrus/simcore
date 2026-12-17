@@ -1,0 +1,23 @@
+{
+  "id": "nylon_pa12",
+  "name": "Nylon PA12 (FDM, XZ)",
+  "category": "polymer",
+  "standard": "Stratasys FDM Nylon 12 MDS_FDM_Nylon 12_0921a",
+  "density_g_cm3": 1.01,
+  "youngs_modulus_mpa": 1510.0,
+  "poissons_ratio": 0.4,
+  "yield_strength_mpa": 49.3,
+  "ultimate_strength_mpa": 49.3,
+  "hdt_c": 94.7,
+  "hdt_load_mpa": 0.45,
+  "print_anisotropy": {
+    "stiffness_z_over_xy": 0.8278,
+    "strength_z_over_xy": 0.8479,
+    "xy_youngs_modulus_mpa": 1510.0,
+    "z_youngs_modulus_mpa": 1250.0,
+    "xy_tensile_strength_mpa": 49.3,
+    "z_tensile_strength_mpa": 41.8
+  },
+  "source": "Stratasys FDM Nylon 12: specific gravity 1.01, tensile modulus 1.51 GPa (XZ) and 1.25 GPa (ZX), yield strength 49.3 MPa (XZ) and 41.8 MPa (ZX), HDT 94.7 C at 66 psi (0.455 MPa) in XY. Engineering stress at break is lower (33.4 MPa XZ) because the material necks; ultimate is set to the maximum engineering stress, which is the yield. Poisson's ratio is a typical PA12 literature value. The XY fields store the XZ (on-edge / in-plane) datasheet column. Nominal simulation defaults, not a design allowable.",
+  "schema_version": "1.0.0"
+}
