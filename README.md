@@ -1,9 +1,25 @@
 # simcore
 
-Deterministic solid-mechanics, kinematics, clash, and cutting-load core for
-**SolidExpress** (C++20 / CMake) and **Millwright** (Go, WebAssembly, and a
-JSON-RPC CLI). The library is `MIT OR Apache-2.0`. It does not link OCCT,
-Netgen, Godot, or Jolt.
+**simcore** is a standalone, bit-deterministic mechanics core for programs that
+need engineering numbers without taking a GPL or LGPL dependency. One Rust
+library answers rigid kinematics, triangle-mesh clearance, closed-form beams
+and cutting forces, and small-strain T4/T10 static FEA. Three thin crates
+expose it:
+
+- **[SolidExpress](https://github.com/solidexpress/solidexpress)** (C++20, CMake, Godot GDExtension) links `libsimcore_ffi.a` through `include/simcore.h`.
+- **[Millwright](https://github.com/snadrus/millwright)** (Go and WebAssembly) calls the same studies from the browser through `wasm-bindgen`, or from Go and MCP through a JSON-RPC 2.0 stdio CLI.
+- Agentic tools use the same CLI: `simcore run study.json` and `simcore stdio`.
+
+The license is **MIT OR Apache-2.0**. `crates/simcore` is
+`#![forbid(unsafe_code)]`. The crate graph does not contain OCCT, Netgen,
+Godot, or Jolt. `scripts/license_audit.py` walks `cargo metadata --locked` and
+fails the build on a dependency that is only available under GPL, LGPL, AGPL,
+SSPL, or EUPL.
+
+Units are millimetres, newtons, and megapascals everywhere, including the C
+ABI and the JSON documents. Version `0.1.0` is a kernel with a locked oracle
+suite, not a mesher and not a nonlinear production solver. The
+[comparison](#how-this-compares) section states that boundary in the open.
 
 ```bash
 cargo test --workspace
@@ -12,7 +28,51 @@ bash scripts/verify.sh
 
 `scripts/verify.sh` runs the Rust tests, the license audit, the C++20 smoke
 test, `cargo check --target wasm32-unknown-unknown -p simcore-wasm`, the oracle
-table, and a JSON-RPC stdio round trip.
+table, two sample studies, and a JSON-RPC stdio round trip. CI on Ubuntu does
+the same job (`.github/workflows/ci.yml`). `rust-version` is 1.85. The
+mechanics crates stay on edition 2021.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph callers
+    SE["SolidExpress C++20"]
+    MW["Millwright Go and browser"]
+    AG["CLI and MCP agents"]
+  end
+  SE -->|simcore.h| FFI[simcore-ffi]
+  MW -->|wasm-bindgen| WASM[simcore-wasm]
+  MW -->|JSON-RPC stdio| CLI[simcore-cli]
+  AG --> CLI
+  FFI --> CORE[simcore]
+  WASM --> CORE
+  CLI --> CORE
+  CORE --> MAT[material]
+  CORE --> KIN[kinematics]
+  CORE --> COL[collision BVH]
+  CORE --> FEA[fea T4 and T10]
+```
+
+| Path | Role |
+| --- | --- |
+| `crates/simcore` | materials, kinematics, clash, analytical mechanics, T4/T10 FEA, oracles |
+| `crates/simcore-ffi` | `staticlib` `libsimcore_ffi.a` and cbindgen `include/simcore.h` |
+| `crates/simcore-wasm` | `wasm-bindgen` exports for `wasm32-unknown-unknown` |
+| `crates/simcore-cli` | `simcore` binary |
+| `materials/` | twelve built-in cards, compiled in with `include_str` |
+| `schemas/` | JSON Schema draft 2020-12 |
+| `examples/cpp_smoke` | C++20 CMake link test |
+| `examples/go_stdio` | Go JSON-RPC client |
+| `examples/studies` | crank-slider, cantilever, and turning documents |
+| `scripts/license_audit.py` | SPDX allow-list over the lockfile |
+| `scripts/verify.sh` | headless verification |
+
+JSON objects use `BTreeMap` key order. Assembly, reductions, and BVH splits
+walk fixed index order. `-0.0` collapses to `0`, integer zeroes stay integers,
+and a non-finite number is rejected before it can be serialized. The unsafe
+surface is the FFI crate. The core, the CLI, and the WASM crate do not use
+`unsafe`.
 
 ## Units
 
@@ -25,47 +85,104 @@ table, and a JSON-RPC stdio round trip.
 | density on a material card | g/cm³ |
 | mass | tonne = g/cm³ × 1e-9 × mm³ |
 | gravity | `g = 9810` mm/s², so `F_N = mass_tonne * a_mm_s2` |
-| angle on JSON and C boundaries | degree |
+| angle on JSON and C boundaries | degree (radians inside the geometric kernels) |
 | power | W, `P = F_N * v_m_per_min / 60` |
+| torque | N·mm, `T = F_N * (D_mm / 2)` |
 
-## Layout
-
-| Path | Role |
-| --- | --- |
-| `crates/simcore` | materials, kinematics, clash, analytical mechanics, T4/T10 FEA |
-| `crates/simcore-ffi` | `libsimcore_ffi.a` and `include/simcore.h` |
-| `crates/simcore-wasm` | `wasm-bindgen` exports |
-| `crates/simcore-cli` | `simcore` binary |
-| `materials/` | the twelve built-in cards, compiled in with `include_str` |
-| `schemas/` | JSON Schema draft 2020-12 for cards and studies |
-| `examples/cpp_smoke` | C++20 CMake link test |
-| `examples/go_stdio` | Go JSON-RPC client |
-| `examples/studies` | small study documents |
+`SCHEMA_VERSION` is `"1.0.0"`.
 
 ## Materials
 
-`simcore materials` prints the registry. Polymers carry FDM `print_anisotropy`
-(Z/XY stiffness and strength). Metals carry a matched Kienzle pair
-(`kc1_1_mpa`, `mc`) and nominal Altintas coefficients (`kt_c`, `kr_c`, `ka_c`)
-at the recommended chip load and 0° rake. `kt_c` is Kienzle `kc` at that chip
-load, so the tangential models agree there. Radial and axial ratios are generic
-carbide end-mill ratios, not identified coefficients. Cards are nominal
-simulation defaults, not design allowables. Sources are on each card.
+`simcore materials` prints the registry. Each card has `density_g_cm3`,
+`youngs_modulus_mpa`, `poissons_ratio`, `yield_strength_mpa`,
+`ultimate_strength_mpa`, and `hdt_c`. Polymers add `print_anisotropy`. Metals
+add `cnc_cutting`. Sources are written on the card. These are nominal
+simulation defaults, not design allowables.
 
-| id | family |
-| --- | --- |
-| `pla`, `petg`, `abs`, `asa`, `nylon_pa12`, `tpu_95a` | FDM polymer |
-| `al_6061_t6`, `al_7075_t6`, `steel_1018`, `steel_4140`, `ss_304`, `ti_6al_4v` | CNC metal |
+| id | family | what the card adds |
+| --- | --- | --- |
+| `pla`, `petg`, `abs`, `asa`, `nylon_pa12`, `tpu_95a` | FDM polymer | Z/XY stiffness and strength ratios |
+| `al_6061_t6`, `al_7075_t6`, `steel_1018`, `steel_4140`, `ss_304`, `ti_6al_4v` | CNC metal | Kienzle `kc1_1_mpa` and `mc`, plus nominal Altintas `kt_c`, `kr_c`, `ka_c` |
 
 A `static_structural` study with `build_direction: "z"` scales modulus and both
-strengths by the anisotropy ratios. That is a transformed-isotropic model, not
-a fully orthotropic element. Metal cards ignore the direction.
+strengths by those ratios. Metals ignore the direction. The scale is a
+transformed-isotropic shortcut: the element itself stays isotropic. `kt_c` is
+Kienzle `kc` at the recommended chip load and 0° rake, so the tangential models
+agree there. `kr_c` and `ka_c` are `kt_c` times library ratios 0.35 and 0.20
+for a generic carbide end mill. They are not coefficients identified from a
+cutting test.
 
-## Studies
+## Kinematics and clash
 
-Every study is one JSON document. `simcore run study.json` and
-`simcore_run_json` return the same envelope. Object keys are sorted.
-`0` and `-0` collapse to `0`. Non-finite numbers are rejected.
+Seven joints, each with motion limits:
+
+| joint | motion |
+| --- | --- |
+| `revolute` | rotation about an axis |
+| `slider` | translation along an axis |
+| `cylindrical` | rotation and translation on one axis |
+| `planar` | two translations and one rotation in a plane |
+| `ball` | three rotations plus a tilt limit |
+| `screw` | travel = `lead_mm * angle_deg / 360` |
+| `gear` | `angle = ratio * driver_applied_angle` (negative ratio = external mesh) |
+
+`solve_chain` composes frames parent × joint. Sibling order is a sorted Kahn
+pass. A command past a stop is clamped and reported as `limit_reached`. That
+flag is independent of `clash`.
+
+`mechanism: { "type": "crank_slider", ... }` solves the chain and also reports
+the closed form `r cos θ + sqrt(l² − (r sin θ)²)`.
+
+Clearance is a median-split AABB BVH over double-precision triangles. The split
+key is centroid coordinate, then triangle index. Distance is the minimum of
+vertex–triangle and edge–edge distances, with segment–triangle tests for
+piercing. Distance ≤ 1e-8 mm is a clash. Contact bisection (`bisect_revolute`,
+`bisect_slider`) searches a bracket whose ends are one clear sample and one
+clashing sample, down to 0.01° or 0.001 mm. Two coaxial regular polygonal
+shells of equal facet count have chord-to-chord gap `Δr cos(π / n)`, which is
+the exact minimum the BVH is checked against.
+
+## Structural solver
+
+Closed forms:
+
+- Rectangular and circular cantilevers, Euler-Bernoulli plus Cowper shear:
+  `δ = P L³ / (3 E I) + P L / (k A G)`, with
+  `k = 10(1+ν)/(12+11ν)` (rectangle) and `k = 6(1+ν)/(7+6ν)` (circle).
+  Root bending stress is `P L (h/2) / I`.
+- Lamé thick-walled cylinder, internal pressure only:
+  `σ_r(r) = a² p / (b² − a²) · (1 − b²/r²)`,
+  `σ_θ(r) = a² p / (b² − a²) · (1 + b²/r²)`.
+- Kienzle turning: `kc = kc1.1 · h^(−mc) · (1 − 0.01 α)`, `Fc = kc · b · h`,
+  with spindle power and torque from the unit rules above.
+- Straight-tooth Altintas milling (edge coefficients omitted, up-milling from
+  φ = 0). A one-flute slot has closed-form mean tangential force `kt · ap · fz / π`.
+
+`static_structural` models are `cantilever_rect`, `lame_cylinder`, or a caller
+mesh. Elements are 4-node T4 or 10-node T10 (straight-sided, 4-point degree-2
+quadrature). The stiffness matrix is sparse symmetric positive-definite.
+Voigt strain is `[εxx, εyy, εzz, γxy, γyz, γzx]`.
+
+| `solver` | method |
+| --- | --- |
+| `skyline_ldlt` | default. Pure-Rust skyline LDLᵀ after deterministic reverse Cuthill–McKee |
+| `pcg_jacobi` | Jacobi-preconditioned conjugate gradient |
+| `pcg_ssor` | SSOR conjugate gradient, ω = 1 (symmetric Gauss–Seidel) |
+
+The skyline envelope is capped at 8,000,000 stored entries. Past that the
+solve returns an error that names `pcg_ssor` instead of switching solver on
+its own. Outputs are nodal displacements (mm), centroid and nodal von Mises
+(MPa), principal stresses, and `min_safety_factor` (null when the peak von
+Mises is ~0). There is no `faer` dependency.
+
+`cnc_cutting` is `turning` or `milling`. Optional `stickout_mm` deflects a
+circular shank with the Cowper model. Turning loads the shank with `Fc`.
+Milling loads it with the peak lateral resultant.
+
+### Study envelope
+
+`simcore run`, `simcore_run_json`, and the WASM `run_json` export return the
+same document. Schemas live in `schemas/`.
 
 ```json
 {
@@ -79,104 +196,116 @@ Every study is one JSON document. `simcore run study.json` and
 }
 ```
 
-A joint limit is never reported as a clash. Pair clearance is never reported
-as a limit. A study that fails validation still returns an envelope with
-`"status":"error"`; the C function returns `SIMCORE_OK` when that body was
-produced. `SIMCORE_NULL`, `SIMCORE_UTF8`, and `SIMCORE_PANIC` mean the call
-itself did not produce a body.
+A study that fails validation still returns `"status":"error"`. The C function
+returns `SIMCORE_OK` when that body was produced. `SIMCORE_NULL`,
+`SIMCORE_UTF8`, and `SIMCORE_PANIC` mean the call itself produced no body.
 
-### `kinematic_clash`
+## Analytical oracles
 
-Joints, all with limits: `revolute`, `slider`, `cylindrical`, `planar`, `ball`,
-`screw` (travel = `lead_mm * angle_deg / 360`), `gear` (`angle = ratio *
-driver_applied_angle`; a negative ratio is an external mesh). Frames compose
-parent × joint. Sibling order is a sorted Kahn pass, so it does not depend on
-map iteration.
+`simcore oracles` prints the table. `cargo test --test oracles` fails if any
+row fails. The numbers below are the measured values from
+`simcore oracles --json` (19 rows, 19 passed). The T10 rows are one locked
+mesh each. A finer mesh would move the error. The tolerance is the acceptance
+limit for that mesh, not a general accuracy claim.
 
-`mechanism: { "type": "crank_slider", ... }` solves the chain and also reports
-the closed form `r cos θ + sqrt(l² − (r sin θ)²)`.
+### Closed form (6)
 
-Meshes named by `link` are transformed by the solved link frame before pair
-clearance. The name `world` stays put. Bisection (`kind: revolute` or
-`slider`) uses the stored mesh coordinates and does not set the study clash
-flag. Revolute precision in the oracle is 0.01°. Slider precision is 0.001 mm.
-Slider bisection translates along +X.
-
-### `static_structural`
-
-`model.kind` is `cantilever_rect`, `lame_cylinder`, or `mesh`. Elements are
-`t4` or `t10` (10-node quadratic tetrahedra, straight-sided). The stiffness
-matrix is sparse symmetric positive-definite. Solvers:
-
-| `solver` | method |
-| --- | --- |
-| `skyline_ldlt` | default, pure-Rust skyline LDLᵀ after deterministic reverse Cuthill–McKee |
-| `pcg_jacobi` | Jacobi-preconditioned conjugate gradient |
-| `pcg_ssor` | SSOR conjugate gradient, ω = 1 (symmetric Gauss–Seidel) |
-
-The skyline envelope is capped at 8,000,000 stored entries and returns an
-error asking for `pcg_ssor` rather than switching solver silently. Outputs are
-nodal displacements (mm), centroid and nodal von Mises (MPa), principal
-stresses, and `min_safety_factor` (null when the peak von Mises is ~0).
-
-faer is not a dependency. The pure-Rust skyline factorization and the two PCG
-variants are the solver.
-
-### `cnc_cutting`
-
-`operation` is `turning` (Kienzle `kc = kc1.1 * h^(-mc) * (1 − 0.01 rake)`,
-`Fc = kc * b * h`) or `milling` (straight-tooth Altintas, edge coefficients
-omitted, up-milling from φ = 0). Optional `stickout_mm` deflects a circular
-shank with Cowper shear. Turning uses `Fc` as the lateral load. Milling uses
-the peak lateral resultant.
-
-## Kinematics and clash
-
-The clash solver is a median-split AABB BVH over double-precision triangles.
-Split order is centroid coordinate, then triangle index, so the tree does not
-depend on hash iteration. Clearance is the minimum of vertex–triangle and
-edge–edge distances, with segment–triangle tests for piercing. Distance ≤ 1e-8
-mm is a clash. Two coaxial regular polygonal shells of equal facet count have
-chord-to-chord gap `Δr cos(π / n_theta)`, which is the exact minimum the BVH
-is checked against.
-
-## Oracles
-
-`simcore oracles` prints this table. `cargo test --test oracles` fails if any
-row fails. The T10 rows are one locked mesh, not a claim about an arbitrarily
-fine mesh.
-
-| check | analytical | numerical | error | limit |
+| Check | Analytical | Numerical | Measured error | Limit |
 | --- | ---: | ---: | ---: | ---: |
-| rectangular bending deflection | 0.20000000 mm | 0.20000000 mm | 0 | 1e-12 abs |
-| rectangular root bending stress | 60 MPa | 60 MPa | 0 | 1e-9 abs |
-| Kienzle turning force | 284.52470561 N | same | 0 | 1e-12 rel |
-| one-flute slot mean Ft | 6.36619772 N | 6.36621792 N | 3.17e-6 rel | 1e-4 rel |
-| Lamé inner hoop | 83.33333333 MPa | same | ~1e-14 | 1e-9 abs |
-| Lamé inner radial | −50 MPa | −50 MPa | 0 | 1e-9 abs |
-| T10 cantilever tip vs Timoshenko | 0.76336190 mm | 0.75043318 mm | 1.69% | 2% rel |
-| T10 midspan σxx | 50 MPa | 50.85084434 MPa | 1.70% | 2% rel |
-| T10 Lamé hoop, worst relative | 0 | 0.00667243 | 0.667% | 1% abs |
-| T10 Lamé radial / pressure | 0 | 0.00908286 | 0.908% | 1.2% abs |
-| crank-slider position | 100.62244148 mm | same | 0 | 1e-9 mm |
-| revolute contact | 30° | 30.00091553° | 0.000916° | 0.01° |
-| slider contact | 40 mm | 39.99977112 mm | 0.000229 mm | 0.001 mm |
-| concentric polygonal gap | 1.99759091 mm | same | ~1e-15 | 1e-9 mm |
-| tool-holder clash and 5 mm clearance | exact | exact | 0 | exact |
-| limit without clash, clash without limit | flags | flags | 0 | exact |
-| bit-identical repeat | 1 | 1 | 0 | exact |
+| Rectangular bending deflection | 0.2 mm | 0.2 mm | 0 | 1e-12 mm |
+| Rectangular root bending stress | 60 MPa | 60 MPa | 0 | 1e-9 MPa |
+| Kienzle turning force | 284.52470560622766 N | 284.52470560622766 N | 0 relative | 1e-12 relative |
+| One-flute slot mean Ft (720 samples) | 6.366197723675814 N | 6.366217924290727 N | 3.173105170474261e-6 relative | 1e-4 relative |
+| Lamé inner hoop, a=10, b=20, p=50 | 83.33333333333333 MPa | 83.33333333333334 MPa | 1.4210854715202004e-14 MPa | 1e-9 MPa |
+| Lamé inner radial `σ_r(a) = −p` | −50 MPa | −50 MPa | 0 | 1e-9 MPa |
 
-The cantilever mesh is `nx=12, ny=2, nz=2`, T10, 120 × 12 × 6 mm, 60 N,
-E = 210000 MPa, ν = 0.3, root fully fixed. The Lamé mesh is a quarter cylinder
-`a=10, b=20, p=50`, `nr=4, nth=12, nz=1`, T10, plane strain. Hoop and radial
-samples are element centroids inset from the faceted wall faces. The bit row
-solves FEA, clearance, the joint chain, study JSON, and Kienzle twice in one
-process and compares bits. Cross-platform `libm` is not part of that claim.
+Bending case: 10 × 10 × 100 mm, 100 N, E = 200000 MPa. Kienzle case:
+`kc1.1 = 800` MPa, `mc = 0.25`, `b = 2` mm, `h = 0.1` mm, 0° rake. Slot case:
+`kt = 100` MPa, `ap = 2` mm, `fz = 0.1` mm, one flute, against `kt · ap · fz / π`.
 
-## SolidExpress
+### T10 FEA against those closed forms (4)
 
-Build the static library and point CMake at it. On Linux, pull the whole
-archive so the Rust runtime is linked, then add `dl`, `pthread`, and `m`.
+| Check | Analytical | Numerical | Measured error | Limit |
+| --- | ---: | ---: | ---: | ---: |
+| Cantilever tip vs Timoshenko | 0.7633619047619047 mm | 0.750433179031267 mm | 0.01693656134788407 relative | 0.02 relative |
+| Midspan outer-fiber `σxx` | 50 MPa | 50.85084433920075 MPa | 0.01701688678401496 relative | 0.02 relative |
+| Lamé hoop, worst \|FEA − Lamé\| / \|σθ\| | 0 | 0.0066724320445581175 | 0.0066724320445581175 | 0.01 |
+| Lamé radial, worst \|Δσr\| / pressure | 0 | 0.009082858796223973 | 0.009082858796223973 | 0.012 |
+
+On this cantilever mesh the tip is stiff by 1.693656134788407% of the
+Timoshenko deflection, and the midspan sample is 1.701688678401496% above
+`P (L/2) (h/2) / I`. The Lamé samples miss by 0.6672432044558118% of \|σθ\|
+and 0.9082858796223973% of pressure.
+
+Cantilever mesh: `nx=12, ny=2, nz=2`, T10, 120 × 12 × 6 mm, 60 N tip load,
+E = 210000 MPa, ν = 0.3, root fully fixed, skyline LDLᵀ. Lamé mesh: quarter
+cylinder `a=10`, `b=20`, `p=50` MPa, height 2 mm, `nr=4, nth=12, nz=1`, T10,
+plane strain. Hoop and radial samples are the 240 element centroids that sit
+inside the wall band, inset from the faceted faces.
+
+### Motion, clash, and repeatability (9)
+
+| Check | Analytical | Numerical | Measured error | Limit |
+| --- | ---: | ---: | ---: | ---: |
+| Crank-slider position, 30 mm / 80 mm / 40° | 100.62244147699313 mm | 100.62244147699313 mm | 0 | 1e-9 mm |
+| Revolute flap contact, `100 sin θ = 50` | 30° | 30.00091552734375° | 0.00091552734375° | 0.01° |
+| Slider contact, 10 mm block vs wall at x = 50 | 40 mm | 39.99977111816406 mm | 0.0002288818359375 mm | 0.001 mm |
+| Concentric 64-gon shells, Δr = 2 mm | 1.9975909124103448 mm | 1.9975909124103421 mm | 2.6645352591003757e-15 mm | 1e-9 mm |
+| Tool holder r = 20 vs fixture x = [15, 30] | clash | clash | 0 | exact |
+| Same holder vs fixture starting at x = 25 | 5 mm | 5 mm | 0 | 1e-8 mm |
+| Command 120°, stop at 90°, no mesh intersection | `limit_reached` | `limit_reached` | 0 | exact |
+| Penetrating triangles, no joint limit | `clash` | `clash` | 0 | exact |
+| Bit-identical repeat in one process | match | match | 0 | exact |
+
+The bit row solves the cantilever, the Lamé quarter, the ring clearance, the
+crank-slider study JSON, the joint chain, and the Kienzle cut twice, and
+compares raw `f64` bits and canonical JSON. That claim is for one build of one
+process. It does not extend to a different platform `libm`.
+
+## Quickstart
+
+### Rust
+
+The mechanics crate is `crates/simcore`. It is not published to crates.io
+(`publish = false`). Depend on it by path, or by git once this tree is on
+GitHub:
+
+```toml
+[dependencies]
+simcore = { git = "https://github.com/snadrus/simcore" }
+# inside this workspace:
+# simcore = { path = "crates/simcore" }
+```
+
+```rust
+use simcore::fea::{cantilever_deflection, rectangular_section};
+use simcore::kinematics::crank_slider_x;
+use simcore::units::deg_to_rad;
+
+fn main() {
+    let section = rectangular_section(10.0, 10.0, 0.0).expect("section");
+    let beam = cantilever_deflection(100.0, 100.0, 200_000.0, section, 0.0).expect("beam");
+    assert!((beam.deflection_bending_mm - 0.2).abs() < 1e-12);
+    assert!((beam.root_bending_stress_mpa - 60.0).abs() < 1e-9);
+
+    let x = crank_slider_x(30.0, 80.0, deg_to_rad(0.0)).expect("slider");
+    assert!((x - 110.0).abs() < 1e-12);
+
+    let body = simcore::study::run_json(
+        r#"{"schema_version":"1.0.0","study_type":"cnc_cutting","material_id":"al_6061_t6","operation":"turning","chip_width_mm":2.0,"chip_thickness_mm":0.1,"diameter_mm":10.0,"stickout_mm":40.0}"#,
+    );
+    println!("{body}");
+}
+```
+
+`material::builtin("pla")`, `kinematics::solve_chain`, `collision::clearance`,
+and `fea::solve_fea` are the direct entry points behind the study runner.
+
+### C++20 / CMake
+
+SolidExpress builds the static library and points CMake at the header. On
+Linux, take the whole archive so the Rust runtime is linked, then add `dl`,
+`pthread`, and `m`.
 
 ```bash
 cargo build --release -p simcore-ffi
@@ -198,10 +327,54 @@ else()
 endif()
 ```
 
-`include/simcore.h` is generated by cbindgen. Status codes are `SIMCORE_OK` (0),
-`SIMCORE_NULL` (1), `SIMCORE_UTF8` (2), `SIMCORE_PANIC` (3), `SIMCORE_ARG` (4),
-`SIMCORE_SOLVER` (5). `SimcoreBuf` is NUL-terminated; `len` excludes the NUL.
-Release it with `simcore_buf_free`.
+`include/simcore.h` is generated by cbindgen (MPL-2.0, build-time only).
+Status codes are `SIMCORE_OK` (0), `SIMCORE_NULL` (1), `SIMCORE_UTF8` (2),
+`SIMCORE_PANIC` (3), `SIMCORE_ARG` (4), `SIMCORE_SOLVER` (5). `SimcoreBuf` is
+NUL-terminated; `len` excludes the NUL. Release it with `simcore_buf_free`.
+
+```cpp
+#include "simcore.h"
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <string>
+
+int main() {
+    double deflection = 0.0, bending = 0.0, stress = 0.0;
+    if (simcore_cantilever_rect(10.0, 10.0, 100.0, 100.0, 200000.0, 0.0,
+                                &deflection, &bending, &stress) != SIMCORE_OK) {
+        return 1;
+    }
+    // bending == 0.2 mm, stress == 60 MPa. Shear makes deflection larger.
+    if (std::abs(bending - 0.2) > 1e-9 || std::abs(stress - 60.0) > 1e-6) {
+        return 1;
+    }
+
+    const double a[] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    const double b[] = {0, 0, 1.5, 1, 0, 1.5, 0, 1, 1.5};
+    const std::uint32_t tri[] = {0u, 1u, 2u};
+    double distance = 0.0;
+    std::int32_t clash = 0;
+    simcore_mesh_clearance(a, 3, tri, 1, b, 3, tri, 1, &distance, &clash);
+    std::cout << "clearance " << distance << " mm, clash " << clash << "\n";
+
+    const char *study =
+        R"({"schema_version":"1.0.0","study_type":"kinematic_clash","mechanism":{"type":"crank_slider","crank_mm":30,"rod_mm":80,"angle_deg":0}})";
+    SimcoreBuf body{};
+    simcore_run_json(study, &body);
+    std::cout << std::string(reinterpret_cast<char *>(body.data), body.len) << "\n";
+    simcore_buf_free(&body);
+}
+```
+
+`examples/cpp_smoke` links this API and checks the 0.2 mm / 60 MPa cantilever,
+a 1.5 mm separation, a penetrating clash, and the crank-slider study at
+110 mm. `bash scripts/cpp_smoke.sh` builds and runs it. The script selects
+`g++` when `c++` on the machine is a clang that cannot see libstdc++.
+
+<details>
+<summary>C functions in <code>include/simcore.h</code></summary>
 
 ```c
 int32_t simcore_version(SimcoreBuf *out);
@@ -235,28 +408,56 @@ int32_t simcore_bisect_revolute(
     double clear_deg, double clash_deg, double precision_deg, double *angle_deg);
 ```
 
-`examples/cpp_smoke` links this API, checks the 0.2 mm / 60 MPa cantilever, a
-1.5 mm separation, a penetrating clash, and a crank-slider study at 110 mm.
-`bash scripts/cpp_smoke.sh` builds and runs it. The script selects `g++` when
-`c++` on the machine is a clang that cannot see libstdc++.
+Slider bisection is available as `collision::bisect_slider` in Rust. It is not
+a separate C symbol in this header.
 
-## Millwright
+</details>
 
-### Browser
+### WebAssembly
 
 ```bash
 rustup target add wasm32-unknown-unknown
 cargo check -p simcore-wasm --target wasm32-unknown-unknown
-# wasm-pack build crates/simcore-wasm --target web
+# browser package, when wasm-pack is installed:
+wasm-pack build crates/simcore-wasm --target web --release
 ```
 
 Exports: `version`, `materials_json`, `run_json`, `crank_slider_x`,
-`cantilever_rect_bending_mm`, `mesh_clearance_json`. `run_json` is the same
-document the CLI and the C ABI accept and does not emit NaN. The numeric
+`cantilever_rect_bending_mm`, `mesh_clearance_json`. `run_json` accepts the
+same document as the CLI and the C ABI and does not emit NaN. The numeric
 helpers return NaN when the input is rejected. Packed meshes are xyz doubles
 and triangle index triples.
 
-### CLI and MCP
+```javascript
+import init, {
+  version,
+  run_json,
+  cantilever_rect_bending_mm,
+  mesh_clearance_json,
+} from "./pkg/simcore_wasm.js";
+
+await init();
+console.log(version());
+// Bending-only rectangular cantilever: 0.2 mm. Rejected input returns NaN.
+console.log(cantilever_rect_bending_mm(10, 10, 100, 100, 200000, 0));
+
+const study = run_json(JSON.stringify({
+  schema_version: "1.0.0",
+  study_type: "kinematic_clash",
+  mechanism: { type: "crank_slider", crank_mm: 30, rod_mm: 80, angle_deg: 0 },
+}));
+console.log(study);
+
+const clearance = mesh_clearance_json(
+  new Float64Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+  new Uint32Array([0, 1, 2]),
+  new Float64Array([0, 0, 1.5, 1, 0, 1.5, 0, 1, 1.5]),
+  new Uint32Array([0, 1, 2]),
+);
+console.log(clearance);
+```
+
+### Go and CLI JSON-RPC
 
 ```text
 simcore materials [--pretty]
@@ -266,31 +467,94 @@ simcore stdio
 simcore oracles [--json]
 ```
 
-`stdio` is one JSON-RPC 2.0 object per line and one response per line.
-Methods: `version`, `materials`, `material` (`{"id":"pla"}`), `run` (the study
-object, `{"study": ...}`, or a JSON string), `oracles`, `clearance`
+`stdio` reads one JSON-RPC 2.0 object per line and writes one response per
+line. Methods: `version`, `materials`, `material` (`{"id":"pla"}`), `run` (the
+study object, `{"study": ...}`, or a JSON string), `oracles`, `clearance`
 (`vertices_a`, `triangles_a`, `vertices_b`, `triangles_b`), `shutdown`.
 
 ```bash
+cargo run -p simcore-cli -- run examples/studies/crank_slider.json
+cargo run -p simcore-cli -- oracles
+```
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"run","params":{"schema_version":"1.0.0","study_type":"kinematic_clash","mechanism":{"type":"crank_slider","crank_mm":30,"rod_mm":80,"angle_deg":0}}}
+{"jsonrpc":"2.0","id":2,"method":"shutdown"}
+```
+
+Millwright's Go side is the same pattern as `examples/go_stdio`:
+
+```bash
+cargo build -p simcore-cli
 cd examples/go_stdio && go run . ../../target/debug/simcore
 ```
 
-### CGo
+That client calls `version`, runs the crank-slider at 0° (slider at 110 mm),
+and shuts the process down. CGo uses the same `simcore.h` and
+`libsimcore_ffi.a` as SolidExpress, including the Linux whole-archive line.
 
-CGo uses the same `simcore.h` and `libsimcore_ffi.a` as SolidExpress, with the
-same Linux whole-archive link line.
+## How this compares
+
+License names below are the public terms of those projects. This table is an
+engineering comparison, not legal advice. "Embeddable without GPL/LGPL" means
+the project can be linked into a closed application under a permissive
+license, which is the constraint SolidExpress and Millwright are written
+against.
+
+|  | simcore | CalculiX | Gmsh / Netgen | Jolt / Rapier | Eigen / AMGCL | ANSYS, SolidWorks Simulation, VERICUT |
+| --- | --- | --- | --- | --- | --- | --- |
+| License | MIT OR Apache-2.0 | GPL-2.0-or-later | Gmsh GPL-2.0-or-later. Netgen LGPL-2.1 | Jolt MIT. Rapier Apache-2.0 | Eigen MPL-2.0 for the library proper. AMGCL MIT | Proprietary |
+| Link into a closed C++ or Go app without a GPL/LGPL obligation | Yes. The lockfile audit rejects GPL, LGPL, AGPL, SSPL, and EUPL. cbindgen is MPL-2.0 and is a build tool. | A static link of `ccx` carries GPL obligations onto the combined work. Keeping it a separate process is the usual boundary. | Gmsh is GPL, same boundary as CalculiX. Netgen's LGPL still obligates Netgen itself; this repository does not vendor it. | Yes. Both are permissive and are built to be embedded. | Eigen's MPL-2.0 is file-level copyleft, not GPL. AMGCL is MIT. You still write the mechanics. | No linkable kernel under these licenses. You buy a seat. |
+| Bit-reproducible results | Same binary, same process: FEA displacements, clearance, joint JSON, study JSON, and Kienzle repeat to the bit. A different platform `libm` is outside that claim. | Not a published bit contract. | Mesh generators. Reproducibility is algorithmic, not a bit contract published for a solver. | Jolt can run lockstep-deterministic. Rapier documents cross-platform determinism work. Both integrate impulses, not a stiffness matrix. | A direct factorization can be reproducible if the ordering is frozen. AMG and SIMD reductions generally are not bit-identical. | Unpublished. Treat a vendor number as that vendor's. |
+| One core for C++20, Go, and browser WASM | C ABI static library, JSON-RPC CLI, `wasm-bindgen`. | Native solver and input decks. | Native mesher APIs. | Jolt is C++. Rapier is Rust and ships WASM. Neither speaks this study schema. | Header-only C++. Every binding is yours. | Desktop applications and vendor APIs. |
+| Built-in FDM and CNC materials | 12 cards. Polymers carry Z/XY ratios. Metals carry Kienzle `kc1.1`, `mc`, and nominal Altintas coefficients. Nominal defaults, not allowables. | General materials through the input deck. No FDM anisotropy or Kienzle library in the solver. | None. They mesh geometry. | Density and friction. No yield strength and no specific cutting force. | None. | Large commercial libraries. VERICUT models stock removal rather than publishing a forkable Kienzle card. |
+| What it computes | 7 rigid joints with limits reported separately from clash. Triangle BVH clearance. Contact bisection to 0.01° and 0.001 mm. Beam, Lamé, Kienzle, and Altintas closed forms. Static linear T4/T10 with skyline LDLᵀ or Jacobi/SSOR PCG. | Static and dynamic FEA, frequency, buckling, heat, geometric and material nonlinearity, contact. Decades of production use. | Unstructured meshes, including tetrahedra. That is the gap this repository leaves open on purpose. | Real-time rigid bodies for games and robotics. | Dense and sparse linear algebra. AMGCL is the solver class for systems past a skyline envelope. | Nonlinear and thermal FEA, certified workflows, and, for VERICUT, swept stock removal plus machine simulation. |
+
+### Current boundary
+
+This is the honest scope of `0.1.0`. Items here are the roadmap, not silent
+features.
+
+- Callers bring a tetrahedral mesh, or use the two structured generators
+  (box beam, quarter cylinder). There is no automatic unstructured tet mesher
+  and no replacement for Gmsh or Netgen in this repository.
+- The continuum model is small-strain isotropic linear elasticity. Plasticity,
+  large deformation, continuum contact, buckling, modal, and thermal analysis
+  are not implemented.
+- Clash is rigid triangle distance. It does not sweep a tool through stock and
+  it does not parse G-code. Millwright owns the toolpath. simcore answers
+  force, shank deflection, and holder/fixture clearance.
+- T10 elements are straight-sided. Quadrature is the 4-point degree-2 rule.
+- The skyline solver stops at 8,000,000 stored entries and returns an error
+  naming `pcg_ssor`. PCG is Jacobi or SSOR with ω = 1, in a fixed index order.
+  It is not algebraic multigrid, and it is not a substitute for AMGCL on a
+  large model.
+- Assembly is single-threaded, on purpose: the reduction order is part of the
+  bit contract.
+- Polymer `build_direction: "z"` scales E, Sy, and Su. Metals ignore it. That
+  is a transformed-isotropic shortcut, not an orthotropic constitutive law.
+- `kr_c` and `ka_c` are library ratios (0.35 and 0.20) times `kt_c`, not
+  coefficients fit to a cutting test.
 
 ## Determinism and license
 
-JSON objects use `BTreeMap` order. Assembly, reduction, and BVH splits use
-fixed index order. The oracle bit row is the reproducibility check.
+`scripts/license_audit.py` evaluates SPDX `OR`, `AND`, and `WITH` expressions.
+An expression passes when one allowed choice is available: MIT, Apache-2.0,
+BSD-2-Clause, BSD-3-Clause, MPL-2.0, Unicode-3.0, or Unicode-DFS-2016.
+`Apache-2.0 WITH LLVM-exception` is accepted. `unicode-ident` (pulled in by
+serde) is the Unicode-license exception. A crate that is only available under
+GPL, LGPL, AGPL, SSPL, or EUPL fails.
 
-`scripts/license_audit.py` walks `cargo metadata --locked`. An SPDX `OR`
-expression passes when one choice is MIT, Apache-2.0, BSD-2-Clause,
-BSD-3-Clause, MPL-2.0, Unicode-3.0, or Unicode-DFS-2016. `Apache-2.0 WITH
-LLVM-exception` is accepted. A crate that is only available under GPL, LGPL,
-AGPL, SSPL, or EUPL fails. `unicode-ident` (via serde) is the Unicode-license
-exception. cbindgen is MPL-2.0.
+The terms are `LICENSE-MIT` and `LICENSE-APACHE`. You may use the software
+under either license. `NOTICE` records the dual license and the material-card
+caveat.
 
-The workspace `rust-version` is 1.85, which is what current crates.io releases
-of the build tools require. The mechanics code itself stays on edition 2021.
+## Development
+
+```bash
+cargo test --workspace
+python3 scripts/license_audit.py
+bash scripts/cpp_smoke.sh
+cargo check -p simcore-wasm --target wasm32-unknown-unknown
+cargo run -p simcore-cli -- oracles
+```
