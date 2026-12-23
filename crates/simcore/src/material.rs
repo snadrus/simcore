@@ -30,6 +30,7 @@ const BUILTIN_JSON: &[(&str, &str)] = &[
         "nylon_pa12",
         include_str!("../../../materials/nylon_pa12.json"),
     ),
+    ("pa_cf", include_str!("../../../materials/pa_cf.json")),
     ("petg", include_str!("../../../materials/petg.json")),
     ("pla", include_str!("../../../materials/pla.json")),
     ("ss_304", include_str!("../../../materials/ss_304.json")),
@@ -63,15 +64,71 @@ pub enum BuildDirection {
 }
 
 /// XY is the in-plane (layer) direction. Ratios are Z divided by XY.
+///
+/// Legacy ratio and `xy_*` / `z_*` fields stay required after normalization so
+/// existing studies keep working. The unit-suffixed fields are the canonical
+/// SolidExpress / Millwright names and are filled from the legacy fields when
+/// a card omits them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrintAnisotropy {
+    #[serde(default)]
     pub stiffness_z_over_xy: f64,
+    #[serde(default)]
     pub strength_z_over_xy: f64,
+    #[serde(default)]
     pub xy_youngs_modulus_mpa: f64,
+    #[serde(default)]
     pub z_youngs_modulus_mpa: f64,
+    #[serde(default)]
     pub xy_tensile_strength_mpa: f64,
+    #[serde(default)]
     pub z_tensile_strength_mpa: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_xy_mpa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e_z_mpa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_t_xy_mpa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_t_z_mpa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elongation_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdt_045_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdt_18_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nu_assumed: Option<f64>,
+}
+
+impl PrintAnisotropy {
+    fn fill_pair(legacy: &mut f64, canonical: &mut Option<f64>) {
+        if *legacy == 0.0 {
+            if let Some(value) = *canonical {
+                *legacy = value;
+            }
+        }
+        if canonical.is_none() && *legacy != 0.0 {
+            *canonical = Some(*legacy);
+        }
+    }
+
+    /// Copy canonical unit-suffixed fields onto the legacy names, and back.
+    pub fn normalize(&mut self) {
+        Self::fill_pair(&mut self.xy_youngs_modulus_mpa, &mut self.e_xy_mpa);
+        Self::fill_pair(&mut self.z_youngs_modulus_mpa, &mut self.e_z_mpa);
+        Self::fill_pair(&mut self.xy_tensile_strength_mpa, &mut self.sigma_t_xy_mpa);
+        Self::fill_pair(&mut self.z_tensile_strength_mpa, &mut self.sigma_t_z_mpa);
+        if self.stiffness_z_over_xy == 0.0 && self.xy_youngs_modulus_mpa > 0.0 {
+            self.stiffness_z_over_xy = self.z_youngs_modulus_mpa / self.xy_youngs_modulus_mpa;
+        }
+        if self.strength_z_over_xy == 0.0 && self.xy_tensile_strength_mpa > 0.0 {
+            self.strength_z_over_xy = self.z_tensile_strength_mpa / self.xy_tensile_strength_mpa;
+        }
+    }
 }
 
 /// Cutting data stored on a metal card.
@@ -168,6 +225,33 @@ impl Material {
     }
 }
 
+fn normalize_material(mat: &mut Material) {
+    if let Some(aniso) = mat.print_anisotropy.as_mut() {
+        aniso.normalize();
+        if aniso.nu_assumed.is_none() {
+            aniso.nu_assumed = Some(mat.poissons_ratio);
+        }
+        if aniso.source.is_none() && !mat.source.is_empty() {
+            aniso.source = Some(mat.source.clone());
+        }
+        if aniso.hdt_045_c.is_none() {
+            aniso.hdt_045_c = mat.hdt_c;
+        }
+    }
+}
+
+fn require_matching(name: &str, legacy: f64, canonical: Option<f64>, id: &str) -> SimResult<()> {
+    if let Some(value) = canonical {
+        units::require_positive(name, value)?;
+        if (value - legacy).abs() > 1.0e-9 {
+            return Err(SimError::new(format!(
+                "material {id} {name} {value} does not match the legacy anisotropy field {legacy}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_material(mat: &Material) -> SimResult<()> {
     if mat.schema_version != SCHEMA_VERSION {
         return Err(SimError::new(format!(
@@ -242,6 +326,37 @@ pub fn validate_material(mat: &Material) -> SimResult<()> {
                     mat.id
                 )));
             }
+            require_matching("e_xy_mpa", aniso.xy_youngs_modulus_mpa, aniso.e_xy_mpa, &mat.id)?;
+            require_matching("e_z_mpa", aniso.z_youngs_modulus_mpa, aniso.e_z_mpa, &mat.id)?;
+            require_matching(
+                "sigma_t_xy_mpa",
+                aniso.xy_tensile_strength_mpa,
+                aniso.sigma_t_xy_mpa,
+                &mat.id,
+            )?;
+            require_matching(
+                "sigma_t_z_mpa",
+                aniso.z_tensile_strength_mpa,
+                aniso.sigma_t_z_mpa,
+                &mat.id,
+            )?;
+            if let Some(elong) = aniso.elongation_pct {
+                units::require_positive("elongation_pct", elong)?;
+            }
+            if let Some(hdt) = aniso.hdt_045_c {
+                units::require_finite("hdt_045_c", hdt)?;
+            }
+            if let Some(hdt) = aniso.hdt_18_c {
+                units::require_finite("hdt_18_c", hdt)?;
+            }
+            if let Some(nu) = aniso.nu_assumed {
+                let nu = units::require_finite("nu_assumed", nu)?;
+                if nu <= -1.0 || nu >= 0.5 {
+                    return Err(SimError::new(
+                        "nu_assumed must lie in (-1, 0.5) for compressible isotropic elasticity",
+                    ));
+                }
+            }
             if mat.cnc_cutting.is_some() {
                 return Err(SimError::new(format!(
                     "polymer {} must not carry cnc_cutting",
@@ -285,10 +400,42 @@ pub fn validate_material(mat: &Material) -> SimResult<()> {
 }
 
 pub fn load_material_json(text: &str) -> SimResult<Material> {
-    let mat: Material =
+    let value: serde_json::Value =
         serde_json::from_str(text).map_err(|err| SimError::new(format!("material json: {err}")))?;
+    load_material_value(&value)
+}
+
+pub fn load_material_value(value: &serde_json::Value) -> SimResult<Material> {
+    if !value.is_object() {
+        return Err(SimError::new(
+            "custom material card must be a JSON object matching schemas/material.schema.json",
+        ));
+    }
+    let mut mat: Material = serde_json::from_value(value.clone()).map_err(|err| {
+        SimError::new(format!(
+            "custom material card is missing a required field or has an invalid type: {err}"
+        ))
+    })?;
+    normalize_material(&mut mat);
     validate_material(&mat)?;
     Ok(mat)
+}
+
+/// Resolve a study material: built-in id string, or an inline card object.
+pub fn resolve_material_ref(
+    value: &serde_json::Value,
+    library: &BTreeMap<String, Material>,
+) -> SimResult<Material> {
+    match value {
+        serde_json::Value::String(id) => library
+            .get(id)
+            .cloned()
+            .ok_or_else(|| SimError::new(format!("unknown material '{id}'"))),
+        serde_json::Value::Object(_) => load_material_value(value),
+        _ => Err(SimError::new(
+            "material must be a built-in material id string or an inline material card object",
+        )),
+    }
 }
 
 fn builtin_map() -> &'static BTreeMap<String, Material> {
@@ -327,7 +474,8 @@ pub fn library_with(
     for (id, mat) in builtin_map() {
         map.insert(id.clone(), mat.clone());
     }
-    for mat in extra {
+    for mut mat in extra {
+        normalize_material(&mut mat);
         validate_material(&mat)?;
         map.insert(mat.id.clone(), mat);
     }
@@ -344,9 +492,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn twelve_builtin_cards_round_trip_deterministically() {
+    fn thirteen_builtin_cards_round_trip_deterministically() {
         let mats = list_builtin();
-        assert_eq!(mats.len(), 12);
+        assert_eq!(mats.len(), 13);
         let ids: Vec<_> = mats.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -356,6 +504,7 @@ mod tests {
                 "al_7075_t6",
                 "asa",
                 "nylon_pa12",
+                "pa_cf",
                 "petg",
                 "pla",
                 "ss_304",
@@ -400,5 +549,82 @@ mod tests {
         assert!(tpu.hdt_c.is_none());
         assert!(tpu.poissons_ratio < 0.5);
         assert!(tpu.youngs_modulus_mpa < 100.0);
+        let aniso = tpu.print_anisotropy.as_ref().unwrap();
+        assert!(aniso.hdt_045_c.is_none());
+        assert!(aniso.hdt_18_c.is_none());
+    }
+
+    #[test]
+    fn pa_cf_card_matches_paht_cf_xy_and_z() {
+        let pa = require_builtin("pa_cf").unwrap();
+        assert!((pa.density_g_cm3 - 1.06).abs() < 1e-12);
+        assert!((pa.youngs_modulus_mpa - 3860.0).abs() < 1e-12);
+        assert!((pa.ultimate_strength_mpa - 92.0).abs() < 1e-12);
+        assert!((pa.hdt_c.unwrap() - 194.0).abs() < 1e-12);
+        let aniso = pa.print_anisotropy.as_ref().unwrap();
+        assert!((aniso.e_xy_mpa.unwrap() - 3860.0).abs() < 1e-12);
+        assert!((aniso.e_z_mpa.unwrap() - 2180.0).abs() < 1e-12);
+        assert!((aniso.sigma_t_xy_mpa.unwrap() - 92.0).abs() < 1e-12);
+        assert!((aniso.sigma_t_z_mpa.unwrap() - 47.0).abs() < 1e-12);
+        assert!((aniso.elongation_pct.unwrap() - 8.4).abs() < 1e-12);
+        assert!((aniso.hdt_045_c.unwrap() - 194.0).abs() < 1e-12);
+        assert!((aniso.hdt_18_c.unwrap() - 170.0).abs() < 1e-12);
+        assert!((aniso.nu_assumed.unwrap() - 0.39).abs() < 1e-12);
+        let z = pa.effective(BuildDirection::Z);
+        assert!((z.youngs_modulus_mpa - 2180.0).abs() < 1e-6);
+        assert!((z.yield_strength_mpa - 47.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn polymer_cards_publish_canonical_print_anisotropy_fields() {
+        for id in ["pla", "petg", "abs", "asa", "tpu_95a", "pa_cf", "nylon_pa12"] {
+            let mat = require_builtin(id).unwrap();
+            let aniso = mat.print_anisotropy.as_ref().expect(id);
+            assert!(aniso.e_xy_mpa.is_some(), "{id} e_xy_mpa");
+            assert!(aniso.e_z_mpa.is_some(), "{id} e_z_mpa");
+            assert!(aniso.sigma_t_xy_mpa.is_some(), "{id} sigma_t_xy_mpa");
+            assert!(aniso.sigma_t_z_mpa.is_some(), "{id} sigma_t_z_mpa");
+            assert!(aniso.elongation_pct.is_some(), "{id} elongation_pct");
+            assert!(aniso.source.as_ref().is_some_and(|s| !s.is_empty()), "{id} source");
+            assert!(aniso.nu_assumed.is_some(), "{id} nu_assumed");
+        }
+    }
+
+    #[test]
+    fn inline_card_accepts_canonical_anisotropy_without_legacy_ratios() {
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "id": "custom_pla",
+            "name": "Custom PLA",
+            "category": "polymer",
+            "standard": "lab",
+            "density_g_cm3": 1.24,
+            "youngs_modulus_mpa": 2500.0,
+            "poissons_ratio": 0.36,
+            "yield_strength_mpa": 40.0,
+            "ultimate_strength_mpa": 40.0,
+            "print_anisotropy": {
+                "e_xy_mpa": 2500.0,
+                "e_z_mpa": 2000.0,
+                "sigma_t_xy_mpa": 40.0,
+                "sigma_t_z_mpa": 30.0,
+                "elongation_pct": 10.0,
+                "hdt_045_c": 55.0,
+                "hdt_18_c": 52.0,
+                "source": "lab coupon",
+                "nu_assumed": 0.36
+            },
+            "source": "lab coupon"
+        }"#;
+        let mat = load_material_json(text).unwrap();
+        let aniso = mat.print_anisotropy.unwrap();
+        assert!((aniso.xy_youngs_modulus_mpa - 2500.0).abs() < 1e-12);
+        assert!((aniso.stiffness_z_over_xy - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn invalid_custom_card_names_the_missing_field() {
+        let err = load_material_json(r#"{"schema_version":"1.0.0","id":"bad"}"#).unwrap_err();
+        assert!(err.message.contains("custom material card"), "{}", err.message);
     }
 }

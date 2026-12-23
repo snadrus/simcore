@@ -11,6 +11,7 @@ use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::panic::{self, AssertUnwindSafe};
 
+use simcore::cancel::CancelToken;
 use simcore::collision::{self, TriangleMesh};
 use simcore::fea::{self, cantilever_deflection, circular_section, rectangular_section};
 use simcore::kinematics;
@@ -27,6 +28,13 @@ pub const SIMCORE_UTF8: i32 = 2;
 pub const SIMCORE_PANIC: i32 = 3;
 pub const SIMCORE_ARG: i32 = 4;
 pub const SIMCORE_SOLVER: i32 = 5;
+pub const SIMCORE_CANCELED: i32 = 6;
+
+/// Opaque, thread-safe cancellation handle. Allocate with
+/// [`simcore_cancel_token_new`] and release with [`simcore_cancel_token_free`].
+pub struct SimcoreCancelToken {
+    inner: CancelToken,
+}
 
 #[repr(C)]
 pub struct SimcoreBuf {
@@ -210,12 +218,90 @@ pub unsafe extern "C" fn simcore_materials_json(out: *mut SimcoreBuf) -> i32 {
 /// `study_json` is a NUL-terminated UTF-8 string or null. `out` is valid or null.
 #[no_mangle]
 pub unsafe extern "C" fn simcore_run_json(study_json: *const c_char, out: *mut SimcoreBuf) -> i32 {
+    simcore_run_json_cancellable(study_json, std::ptr::null(), out)
+}
+
+/// Allocate a cancellation token. Free it with [`simcore_cancel_token_free`].
+#[no_mangle]
+pub extern "C" fn simcore_cancel_token_new() -> *mut SimcoreCancelToken {
+    Box::into_raw(Box::new(SimcoreCancelToken {
+        inner: CancelToken::new(),
+    }))
+}
+
+/// Request cancellation. Thread-safe. No-op when `token` is null.
+///
+/// # Safety
+/// `token` is null or a live token from [`simcore_cancel_token_new`].
+#[no_mangle]
+pub unsafe extern "C" fn simcore_cancel_token_cancel(token: *const SimcoreCancelToken) {
+    if token.is_null() {
+        return;
+    }
+    (*token).inner.cancel();
+}
+
+/// Return whether the token has been cancelled. Null tokens return false.
+///
+/// # Safety
+/// `token` is null or a live token from [`simcore_cancel_token_new`].
+#[no_mangle]
+pub unsafe extern "C" fn simcore_cancel_token_is_canceled(token: *const SimcoreCancelToken) -> bool {
+    if token.is_null() {
+        return false;
+    }
+    (*token).inner.is_canceled()
+}
+
+/// Release a token from [`simcore_cancel_token_new`]. No-op when `token` is null.
+///
+/// # Safety
+/// `token` is null or a token previously returned by this library and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn simcore_cancel_token_free(token: *mut SimcoreCancelToken) {
+    if token.is_null() {
+        return;
+    }
+    drop(Box::from_raw(token));
+}
+
+/// Run one study. `cancel == NULL` is identical to [`simcore_run_json`].
+/// A cancelled token writes the error envelope and returns `SIMCORE_CANCELED`.
+///
+/// # Safety
+/// `study_json` is a NUL-terminated UTF-8 string or null. `cancel` is null or a
+/// live token. `out` is valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn simcore_run_json_cancellable(
+    study_json: *const c_char,
+    cancel: *const SimcoreCancelToken,
+    out: *mut SimcoreBuf,
+) -> i32 {
     guard(|| {
         let text = match read_cstr(study_json) {
             Ok(value) => value,
             Err(code) => return code,
         };
-        write_string(out, study::run_json(text))
+        let token = if cancel.is_null() {
+            CancelToken::never().clone()
+        } else {
+            (*cancel).inner.clone()
+        };
+        let body = study::run_json_cancellable(text, &token);
+        let canceled = token.is_canceled()
+            && serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .is_some_and(|value| study::study_was_canceled(&value));
+        let rc = write_string(out, body);
+        if rc != SIMCORE_OK {
+            return rc;
+        }
+        if canceled {
+            set_error("canceled");
+            SIMCORE_CANCELED
+        } else {
+            SIMCORE_OK
+        }
     })
 }
 
@@ -563,6 +649,13 @@ mod tests {
         let header = include_str!("../../../include/simcore.h");
         for name in [
             "simcore_run_json",
+            "simcore_run_json_cancellable",
+            "simcore_cancel_token_new",
+            "simcore_cancel_token_cancel",
+            "simcore_cancel_token_is_canceled",
+            "simcore_cancel_token_free",
+            "SIMCORE_CANCELED",
+            "SimcoreCancelToken",
             "simcore_materials_json",
             "simcore_cantilever_rect",
             "simcore_cantilever_circ",
@@ -674,5 +767,42 @@ mod tests {
         let text = take(&mut buf);
         assert!(text.contains("\"status\":\"ok\""));
         assert!(text.contains("110"));
+    }
+
+    #[test]
+    fn cancel_token_null_is_safe_and_precancel_aborts() {
+        unsafe {
+            simcore_cancel_token_cancel(std::ptr::null());
+            assert!(!simcore_cancel_token_is_canceled(std::ptr::null()));
+            simcore_cancel_token_free(std::ptr::null_mut());
+        }
+        let token = simcore_cancel_token_new();
+        assert!(!token.is_null());
+        unsafe { simcore_cancel_token_cancel(token) };
+        assert!(unsafe { simcore_cancel_token_is_canceled(token) });
+        let study = CString::new(
+            r#"{"schema_version":"1.0.0","study_type":"kinematic_clash","mechanism":{"type":"crank_slider","crank_mm":30,"rod_mm":80,"angle_deg":0}}"#,
+        )
+        .unwrap();
+        let mut buf = SimcoreBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        let rc = unsafe { simcore_run_json_cancellable(study.as_ptr(), token, &mut buf) };
+        assert_eq!(rc, SIMCORE_CANCELED);
+        let text = take(&mut buf);
+        assert!(text.contains("canceled"));
+        unsafe { simcore_cancel_token_free(token) };
+
+        let mut buf = SimcoreBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        let rc = unsafe { simcore_run_json_cancellable(study.as_ptr(), std::ptr::null(), &mut buf) };
+        assert_eq!(rc, SIMCORE_OK);
+        let text = take(&mut buf);
+        assert!(text.contains("\"status\":\"ok\""));
     }
 }

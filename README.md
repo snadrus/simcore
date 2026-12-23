@@ -17,7 +17,7 @@ fails the build on a dependency that is only available under GPL, LGPL, AGPL,
 SSPL, or EUPL.
 
 Units are millimetres, newtons, and megapascals everywhere, including the C
-ABI and the JSON documents. Version `0.1.0` is a kernel with a locked oracle
+ABI and the JSON documents. Version `0.2.0` is a kernel with a locked oracle
 suite, not a mesher and not a nonlinear production solver. The
 [comparison](#how-this-compares) section states that boundary in the open.
 
@@ -60,7 +60,7 @@ flowchart LR
 | `crates/simcore-ffi` | `staticlib` `libsimcore_ffi.a` and cbindgen `include/simcore.h` |
 | `crates/simcore-wasm` | `wasm-bindgen` exports for `wasm32-unknown-unknown` |
 | `crates/simcore-cli` | `simcore` binary |
-| `materials/` | twelve built-in cards, compiled in with `include_str` |
+| `materials/` | thirteen built-in cards, compiled in with `include_str` |
 | `schemas/` | JSON Schema draft 2020-12 |
 | `examples/cpp_smoke` | C++20 CMake link test |
 | `examples/go_stdio` | Go JSON-RPC client |
@@ -97,12 +97,70 @@ surface is the FFI crate. The core, the CLI, and the WASM crate do not use
 `youngs_modulus_mpa`, `poissons_ratio`, `yield_strength_mpa`,
 `ultimate_strength_mpa`, and `hdt_c`. Polymers add `print_anisotropy`. Metals
 add `cnc_cutting`. Sources are written on the card. These are nominal
-simulation defaults, not design allowables.
+simulation defaults, not design allowables. The canonical card schema is
+`schemas/material.schema.json`.
+
+Polymer `print_anisotropy` keeps the legacy ratio fields and also publishes
+the unit-suffixed names `e_xy_mpa`, `e_z_mpa`, `sigma_t_xy_mpa`,
+`sigma_t_z_mpa`, `elongation_pct`, `hdt_045_c`, `hdt_18_c`, `source`, and
+`nu_assumed`.
 
 | id | family | what the card adds |
 | --- | --- | --- |
-| `pla`, `petg`, `abs`, `asa`, `nylon_pa12`, `tpu_95a` | FDM polymer | Z/XY stiffness and strength ratios |
+| `pla`, `petg`, `abs`, `asa`, `nylon_pa12`, `tpu_95a`, `pa_cf` | FDM polymer | Z/XY stiffness and strength, plus the canonical `print_anisotropy` fields |
 | `al_6061_t6`, `al_7075_t6`, `steel_1018`, `steel_4140`, `ss_304`, `ti_6al_4v` | CNC metal | Kienzle `kc1_1_mpa` and `mc`, plus nominal Altintas `kt_c`, `kr_c`, `ka_c` |
+
+`pa_cf` is Bambu Lab PAHT-CF: `E_xy = 3860 MPa`, `E_z = 2180 MPa`,
+`σt_xy = 92 MPa`, `σt_z = 47 MPa`, density `1.06 g/cm³`, HDT `194 °C` at
+0.45 MPa. `nu_assumed = 0.39` is a documented PA12-family assumption.
+
+A study may name a built-in id (`material_id` or `material`: `"pa_cf"`) or
+pass an inline card object:
+
+```json
+{
+  "schema_version": "1.0.0",
+  "study_type": "static_structural",
+  "material": {
+    "schema_version": "1.0.0",
+    "id": "custom_petg",
+    "name": "Custom PETG",
+    "category": "polymer",
+    "standard": "lab",
+    "density_g_cm3": 1.27,
+    "youngs_modulus_mpa": 1800.0,
+    "poissons_ratio": 0.4,
+    "yield_strength_mpa": 30.0,
+    "ultimate_strength_mpa": 30.0,
+    "print_anisotropy": {
+      "e_xy_mpa": 1800.0,
+      "e_z_mpa": 1500.0,
+      "sigma_t_xy_mpa": 30.0,
+      "sigma_t_z_mpa": 22.0,
+      "elongation_pct": 8.0,
+      "hdt_045_c": 70.0,
+      "hdt_18_c": 63.0,
+      "source": "lab",
+      "nu_assumed": 0.4
+    },
+    "source": "lab"
+  },
+  "model": {
+    "kind": "cantilever_rect",
+    "length_mm": 40.0,
+    "width_mm": 8.0,
+    "height_mm": 8.0,
+    "load_n": 20.0,
+    "nx": 2,
+    "ny": 1,
+    "nz": 1,
+    "element": "t4"
+  }
+}
+```
+
+An invalid custom card returns the usual study envelope with
+`"status":"error"` and a message that names the missing or invalid field.
 
 A `static_structural` study with `build_direction: "z"` scales modulus and both
 strengths by those ratios. Metals ignore the direction. The scale is a
@@ -303,34 +361,51 @@ and `fea::solve_fea` are the direct entry points behind the study runner.
 
 ### C++20 / CMake
 
-SolidExpress builds the static library and points CMake at the header. On
-Linux, take the whole archive so the Rust runtime is linked, then add `dl`,
-`pthread`, and `m`.
+The root `CMakeLists.txt` builds `simcore-ffi` with Cargo and exports
+`simcore::ffi`. SolidExpress can consume it with `FetchContent` or
+`add_subdirectory`:
 
-```bash
-cargo build --release -p simcore-ffi
+```cmake
+include(FetchContent)
+FetchContent_Declare(
+    simcore
+    GIT_REPOSITORY https://github.com/snadrus/simcore.git
+    GIT_TAG v0.2.0
+)
+FetchContent_MakeAvailable(simcore)
+target_link_libraries(solidexpress PRIVATE simcore::ffi)
 ```
 
 ```cmake
-target_include_directories(solidexpress PRIVATE /path/to/simcore/include)
-if(UNIX AND NOT APPLE)
-    target_link_libraries(solidexpress PRIVATE
-        "-Wl,--whole-archive" /path/to/simcore/target/release/libsimcore_ffi.a
-        "-Wl,--no-whole-archive"
-        dl pthread m)
-elseif(APPLE)
-    target_link_libraries(solidexpress PRIVATE
-        "-force_load" /path/to/simcore/target/release/libsimcore_ffi.a)
-else()
-    target_link_libraries(solidexpress PRIVATE
-        /path/to/simcore/target/release/simcore_ffi.lib)
-endif()
+add_subdirectory(/path/to/simcore simcore_build)
+target_link_libraries(solidexpress PRIVATE simcore::ffi)
 ```
+
+`simcore::ffi` adds `include/` and the platform system libraries: `pthread`,
+`dl`, and `m` on Linux; `Security` and `System` on macOS; `ws2_32`,
+`userenv`, `bcrypt`, and `ntdll` on Windows. `SIMCORE_CARGO_PROFILE` defaults
+to `release`.
 
 `include/simcore.h` is generated by cbindgen (MPL-2.0, build-time only).
 Status codes are `SIMCORE_OK` (0), `SIMCORE_NULL` (1), `SIMCORE_UTF8` (2),
-`SIMCORE_PANIC` (3), `SIMCORE_ARG` (4), `SIMCORE_SOLVER` (5). `SimcoreBuf` is
+`SIMCORE_PANIC` (3), `SIMCORE_ARG` (4), `SIMCORE_SOLVER` (5),
+`SIMCORE_CANCELED` (6). `SimcoreBuf` is
 NUL-terminated; `len` excludes the NUL. Release it with `simcore_buf_free`.
+
+`SimcoreCancelToken` is an opaque, thread-safe handle. `NULL` is a no-op for
+cancel, query, and free. `simcore_run_json_cancellable` with a `NULL` token
+matches `simcore_run_json`. A cancelled token returns `SIMCORE_CANCELED` and
+writes a JSON error envelope whose message is `canceled`.
+
+```cpp
+SimcoreCancelToken *token = simcore_cancel_token_new();
+simcore_cancel_token_cancel(token);
+SimcoreBuf body{};
+int32_t rc = simcore_run_json_cancellable(study, token, &body);
+// rc == SIMCORE_CANCELED
+simcore_buf_free(&body);
+simcore_cancel_token_free(token);
+```
 
 ```cpp
 #include "simcore.h"
@@ -380,6 +455,12 @@ a 1.5 mm separation, a penetrating clash, and the crank-slider study at
 int32_t simcore_version(SimcoreBuf *out);
 int32_t simcore_materials_json(SimcoreBuf *out);
 int32_t simcore_run_json(const char *study_json, SimcoreBuf *out);
+int32_t simcore_run_json_cancellable(const char *study_json,
+    const SimcoreCancelToken *cancel, SimcoreBuf *out);
+SimcoreCancelToken *simcore_cancel_token_new(void);
+void simcore_cancel_token_cancel(const SimcoreCancelToken *token);
+bool simcore_cancel_token_is_canceled(const SimcoreCancelToken *token);
+void simcore_cancel_token_free(SimcoreCancelToken *token);
 int32_t simcore_last_error(SimcoreBuf *out);
 void    simcore_buf_free(SimcoreBuf *buf);
 
@@ -507,12 +588,12 @@ against.
 | Link into a closed C++ or Go app without a GPL/LGPL obligation | Yes. The lockfile audit rejects GPL, LGPL, AGPL, SSPL, and EUPL. cbindgen is MPL-2.0 and is a build tool. | A static link of `ccx` carries GPL obligations onto the combined work. Keeping it a separate process is the usual boundary. | Gmsh is GPL, same boundary as CalculiX. Netgen's LGPL still obligates Netgen itself; this repository does not vendor it. | Yes. Both are permissive and are built to be embedded. | Eigen's MPL-2.0 is file-level copyleft, not GPL. AMGCL is MIT. You still write the mechanics. | No linkable kernel under these licenses. You buy a seat. |
 | Bit-reproducible results | Same binary, same process: FEA displacements, clearance, joint JSON, study JSON, and Kienzle repeat to the bit. A different platform `libm` is outside that claim. | Not a published bit contract. | Mesh generators. Reproducibility is algorithmic, not a bit contract published for a solver. | Jolt can run lockstep-deterministic. Rapier documents cross-platform determinism work. Both integrate impulses, not a stiffness matrix. | A direct factorization can be reproducible if the ordering is frozen. AMG and SIMD reductions generally are not bit-identical. | Unpublished. Treat a vendor number as that vendor's. |
 | One core for C++20, Go, and browser WASM | C ABI static library, JSON-RPC CLI, `wasm-bindgen`. | Native solver and input decks. | Native mesher APIs. | Jolt is C++. Rapier is Rust and ships WASM. Neither speaks this study schema. | Header-only C++. Every binding is yours. | Desktop applications and vendor APIs. |
-| Built-in FDM and CNC materials | 12 cards. Polymers carry Z/XY ratios. Metals carry Kienzle `kc1.1`, `mc`, and nominal Altintas coefficients. Nominal defaults, not allowables. | General materials through the input deck. No FDM anisotropy or Kienzle library in the solver. | None. They mesh geometry. | Density and friction. No yield strength and no specific cutting force. | None. | Large commercial libraries. VERICUT models stock removal rather than publishing a forkable Kienzle card. |
+| Built-in FDM and CNC materials | 13 cards, including PA-CF. Polymers carry Z/XY ratios and canonical `print_anisotropy` fields. Metals carry Kienzle `kc1.1`, `mc`, and nominal Altintas coefficients. Nominal defaults, not allowables. | General materials through the input deck. No FDM anisotropy or Kienzle library in the solver. | None. They mesh geometry. | Density and friction. No yield strength and no specific cutting force. | None. | Large commercial libraries. VERICUT models stock removal rather than publishing a forkable Kienzle card. |
 | What it computes | 7 rigid joints with limits reported separately from clash. Triangle BVH clearance. Contact bisection to 0.01° and 0.001 mm. Beam, Lamé, Kienzle, and Altintas closed forms. Static linear T4/T10 with skyline LDLᵀ or Jacobi/SSOR PCG. | Static and dynamic FEA, frequency, buckling, heat, geometric and material nonlinearity, contact. Decades of production use. | Unstructured meshes, including tetrahedra. That is the gap this repository leaves open on purpose. | Real-time rigid bodies for games and robotics. | Dense and sparse linear algebra. AMGCL is the solver class for systems past a skyline envelope. | Nonlinear and thermal FEA, certified workflows, and, for VERICUT, swept stock removal plus machine simulation. |
 
 ### Current boundary
 
-This is the honest scope of `0.1.0`. Items here are the roadmap, not silent
+This is the honest scope of `0.2.0`. Items here are the roadmap, not silent
 features.
 
 - Callers bring a tetrahedral mesh, or use the two structured generators

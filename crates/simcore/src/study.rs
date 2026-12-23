@@ -9,6 +9,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::cancel::CancelToken;
 use crate::collision::{self, TriangleMesh};
 use crate::error::{SimError, SimResult};
 use crate::fea::{
@@ -22,23 +23,35 @@ use crate::units::{self, SCHEMA_VERSION};
 
 /// Run a study document and return canonical JSON, including failures.
 pub fn run_json(text: &str) -> String {
+    run_json_cancellable(text, CancelToken::never())
+}
+
+/// Run a study and abort with a JSON error envelope when `cancel` is set.
+pub fn run_json_cancellable(text: &str, cancel: &CancelToken) -> String {
     let value = match serde_json::from_str::<Value>(text) {
         Ok(value) => value,
         Err(err) => return finish(&error_envelope("", &format!("study json: {err}"))),
     };
-    finish(&run_value(&value))
+    finish(&run_value_cancellable(&value, cancel))
 }
 
 pub fn run_value(value: &Value) -> Value {
+    run_value_cancellable(value, CancelToken::never())
+}
+
+pub fn run_value_cancellable(value: &Value, cancel: &CancelToken) -> Value {
     let study_type = value
         .get("study_type")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if let Err(err) = cancel.check() {
+        return error_envelope(&study_type, &err.message);
+    }
     let ran = match study_type.as_str() {
-        "kinematic_clash" => run_kinematic(value),
-        "static_structural" => run_structural(value),
-        "cnc_cutting" => run_cnc(value),
+        "kinematic_clash" => run_kinematic(value, cancel),
+        "static_structural" => run_structural(value, cancel),
+        "cnc_cutting" => run_cnc(value, cancel),
         "" => Err(SimError::new("study_type is required")),
         other => Err(SimError::new(format!(
             "unknown study_type '{other}', expected kinematic_clash, static_structural, or cnc_cutting"
@@ -48,6 +61,13 @@ pub fn run_value(value: &Value) -> Value {
         Ok(body) => body,
         Err(err) => error_envelope(&study_type, &err.message),
     }
+}
+
+pub fn study_was_canceled(value: &Value) -> bool {
+    value
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| messages.iter().any(|m| m.as_str() == Some("canceled")))
 }
 
 fn finish(value: &Value) -> String {
@@ -111,12 +131,35 @@ fn check_version(version: &str) -> SimResult<()> {
     }
 }
 
-fn validate_cards(cards: &[Material]) -> SimResult<()> {
-    if cards.is_empty() {
-        return Ok(());
+fn load_study_materials(cards: &[Value]) -> SimResult<Vec<Material>> {
+    cards
+        .iter()
+        .enumerate()
+        .map(|(i, card)| {
+            material::load_material_value(card).map_err(|err| {
+                SimError::new(format!("materials[{i}]: {}", err.message))
+            })
+        })
+        .collect()
+}
+
+fn resolve_study_material(
+    material_id: Option<&str>,
+    material: Option<&Value>,
+    library: &std::collections::BTreeMap<String, Material>,
+) -> SimResult<Material> {
+    if let Some(value) = material {
+        return material::resolve_material_ref(value, library);
     }
-    material::library_with(cards.iter().cloned())?;
-    Ok(())
+    if let Some(id) = material_id {
+        return library
+            .get(id)
+            .cloned()
+            .ok_or_else(|| SimError::new(format!("unknown material '{id}'")));
+    }
+    Err(SimError::new(
+        "material or material_id is required: a built-in id string or an inline material card",
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,7 +209,7 @@ struct KinematicStudy {
     schema_version: String,
     study_type: String,
     #[serde(default)]
-    materials: Vec<Material>,
+    materials: Vec<Value>,
     #[serde(default)]
     chain: Vec<LinkInput>,
     #[serde(default)]
@@ -179,14 +222,16 @@ struct KinematicStudy {
     mechanism: Option<MechanismSpec>,
 }
 
-fn run_kinematic(value: &Value) -> SimResult<Value> {
+fn run_kinematic(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
     let study: KinematicStudy = serde_json::from_value(value.clone())
         .map_err(|err| SimError::new(format!("kinematic_clash: {err}")))?;
     check_version(&study.schema_version)?;
     if study.study_type != "kinematic_clash" {
         return Err(SimError::new("study_type does not match kinematic_clash"));
     }
-    validate_cards(&study.materials)?;
+    cancel.check()?;
+    let cards = load_study_materials(&study.materials)?;
+    material::library_with(cards)?;
     if study.chain.is_empty()
         && study.mechanism.is_none()
         && study.pairs.is_empty()
@@ -239,7 +284,8 @@ fn run_kinematic(value: &Value) -> SimResult<Value> {
                 pair[1]
             ))
         })?;
-        let hit = collision::clearance(left, right)?;
+        cancel.check()?;
+        let hit = collision::clearance_cancellable(left, right, cancel)?;
         clash |= hit.clash;
         clearances.push(json!({
             "a": pair[0],
@@ -271,7 +317,7 @@ fn run_kinematic(value: &Value) -> SimResult<Value> {
                 clash: clash_sample,
                 precision,
                 ..
-            } => collision::bisect_revolute(
+            } => collision::bisect_revolute_cancellable(
                 &moving,
                 &fixed,
                 *origin_mm,
@@ -279,13 +325,21 @@ fn run_kinematic(value: &Value) -> SimResult<Value> {
                 *clear,
                 *clash_sample,
                 *precision,
+                cancel,
             )?,
             BisectSpec::Slider {
                 clear,
                 clash: clash_sample,
                 precision,
                 ..
-            } => collision::bisect_slider(&moving, &fixed, *clear, *clash_sample, *precision)?,
+            } => collision::bisect_slider_cancellable(
+                &moving,
+                &fixed,
+                *clear,
+                *clash_sample,
+                *precision,
+                cancel,
+            )?,
         };
         messages.push(
             "bisection uses stored mesh coordinates and does not set the study clash flag".into(),
@@ -423,13 +477,16 @@ struct SampleSpec {
 struct StructuralStudy {
     schema_version: String,
     study_type: String,
-    material_id: String,
+    #[serde(default)]
+    material_id: Option<String>,
+    #[serde(default)]
+    material: Option<Value>,
     #[serde(default = "default_xy")]
     build_direction: String,
     #[serde(default = "default_solver_name")]
     solver: String,
     #[serde(default)]
-    materials: Vec<Material>,
+    materials: Vec<Value>,
     #[serde(default)]
     samples: Vec<SampleSpec>,
     model: StructuralModel,
@@ -463,17 +520,22 @@ fn parse_direction(text: &str) -> SimResult<BuildDirection> {
     }
 }
 
-fn run_structural(value: &Value) -> SimResult<Value> {
+fn run_structural(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
     let study: StructuralStudy = serde_json::from_value(value.clone())
         .map_err(|err| SimError::new(format!("static_structural: {err}")))?;
     check_version(&study.schema_version)?;
     if study.study_type != "static_structural" {
         return Err(SimError::new("study_type does not match static_structural"));
     }
-    let library = material::library_with(study.materials.iter().cloned())?;
-    let mat = library
-        .get(&study.material_id)
-        .ok_or_else(|| SimError::new(format!("unknown material '{}'", study.material_id)))?;
+    cancel.check()?;
+    let cards = load_study_materials(&study.materials)?;
+    let library = material::library_with(cards)?;
+    let mat = resolve_study_material(
+        study.material_id.as_deref(),
+        study.material.as_ref(),
+        &library,
+    )?;
+    let material_id = mat.id.clone();
     let direction = parse_direction(&study.build_direction)?;
     let props = mat.effective(direction);
     let solver = SolverKind::parse(&study.solver)?;
@@ -572,7 +634,7 @@ fn run_structural(value: &Value) -> SimResult<Value> {
         }
     };
     let (problem, beam_dims) = problem;
-    let solved = fea::solve_fea(&problem)?;
+    let solved = fea::solve_fea_cancellable(&problem, cancel)?;
 
     if let Some((length, width, height, load)) = beam_dims {
         let section = fea::rectangular_section(width, height, props.poissons_ratio)?;
@@ -666,7 +728,7 @@ fn run_structural(value: &Value) -> SimResult<Value> {
             "build_direction": study.build_direction,
             "displacements_mm": solved.displacements_mm,
             "element_von_mises_mpa": solved.element_von_mises_mpa,
-            "material_id": study.material_id,
+            "material_id": material_id,
             "max_displacement_mm": solved.max_displacement_mm,
             "max_principal_mpa": solved.max_principal_mpa,
             "max_von_mises_mpa": solved.max_von_mises_mpa,
@@ -691,10 +753,13 @@ fn run_structural(value: &Value) -> SimResult<Value> {
 struct CncStudy {
     schema_version: String,
     study_type: String,
-    material_id: String,
+    #[serde(default)]
+    material_id: Option<String>,
+    #[serde(default)]
+    material: Option<Value>,
     operation: String,
     #[serde(default)]
-    materials: Vec<Material>,
+    materials: Vec<Value>,
     #[serde(default)]
     chip_width_mm: Option<f64>,
     #[serde(default)]
@@ -731,21 +796,25 @@ struct CncStudy {
     ka_c_mpa: Option<f64>,
 }
 
-fn run_cnc(value: &Value) -> SimResult<Value> {
+fn run_cnc(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
     let study: CncStudy = serde_json::from_value(value.clone())
         .map_err(|err| SimError::new(format!("cnc_cutting: {err}")))?;
     check_version(&study.schema_version)?;
     if study.study_type != "cnc_cutting" {
         return Err(SimError::new("study_type does not match cnc_cutting"));
     }
-    let library = material::library_with(study.materials.iter().cloned())?;
-    let mat = library
-        .get(&study.material_id)
-        .ok_or_else(|| SimError::new(format!("unknown material '{}'", study.material_id)))?;
+    cancel.check()?;
+    let cards = load_study_materials(&study.materials)?;
+    let library = material::library_with(cards)?;
+    let mat = resolve_study_material(
+        study.material_id.as_deref(),
+        study.material.as_ref(),
+        &library,
+    )?;
     let card = mat.cnc_cutting.as_ref();
     let mut messages = Vec::new();
     let mut result = serde_json::Map::new();
-    result.insert("material_id".into(), json!(study.material_id));
+    result.insert("material_id".into(), json!(mat.id));
     result.insert("operation".into(), json!(study.operation));
 
     let lateral = match study.operation.as_str() {
@@ -1001,5 +1070,117 @@ mod tests {
                 > 0.0
         );
         assert!(value["result"]["min_safety_factor"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn pa_cf_structural_study_uses_the_builtin_card() {
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "static_structural",
+            "material_id": "pa_cf",
+            "build_direction": "z",
+            "model": {
+                "kind": "cantilever_rect",
+                "length_mm": 40.0,
+                "width_mm": 8.0,
+                "height_mm": 8.0,
+                "load_n": 20.0,
+                "nx": 2,
+                "ny": 1,
+                "nz": 1,
+                "element": "t4"
+            }
+        }"#;
+        let value: Value = serde_json::from_str(&run_json(text)).unwrap();
+        assert_eq!(value["status"], "ok");
+        assert!((value["result"]["youngs_modulus_mpa"].as_f64().unwrap() - 2180.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inline_material_card_runs_without_a_builtin_id() {
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "static_structural",
+            "material": {
+                "schema_version": "1.0.0",
+                "id": "custom_petg",
+                "name": "Custom PETG",
+                "category": "polymer",
+                "standard": "lab",
+                "density_g_cm3": 1.27,
+                "youngs_modulus_mpa": 1800.0,
+                "poissons_ratio": 0.4,
+                "yield_strength_mpa": 30.0,
+                "ultimate_strength_mpa": 30.0,
+                "print_anisotropy": {
+                    "e_xy_mpa": 1800.0,
+                    "e_z_mpa": 1500.0,
+                    "sigma_t_xy_mpa": 30.0,
+                    "sigma_t_z_mpa": 22.0,
+                    "elongation_pct": 8.0,
+                    "hdt_045_c": 70.0,
+                    "hdt_18_c": 63.0,
+                    "source": "lab",
+                    "nu_assumed": 0.4
+                },
+                "source": "lab"
+            },
+            "model": {
+                "kind": "cantilever_rect",
+                "length_mm": 40.0,
+                "width_mm": 8.0,
+                "height_mm": 8.0,
+                "load_n": 20.0,
+                "nx": 2,
+                "ny": 1,
+                "nz": 1,
+                "element": "t4"
+            }
+        }"#;
+        let value: Value = serde_json::from_str(&run_json(text)).unwrap();
+        assert_eq!(value["status"], "ok", "{value}");
+        assert_eq!(value["result"]["material_id"], "custom_petg");
+        assert!((value["result"]["youngs_modulus_mpa"].as_f64().unwrap() - 1800.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn invalid_inline_material_returns_structured_error_json() {
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "static_structural",
+            "material": {"id": "broken"},
+            "model": {
+                "kind": "cantilever_rect",
+                "length_mm": 40.0,
+                "width_mm": 8.0,
+                "height_mm": 8.0,
+                "load_n": 20.0,
+                "nx": 2,
+                "ny": 1,
+                "nz": 1,
+                "element": "t4"
+            }
+        }"#;
+        let value: Value = serde_json::from_str(&run_json(text)).unwrap();
+        assert_eq!(value["status"], "error");
+        let message = value["messages"][0].as_str().unwrap();
+        assert!(message.contains("custom material card"), "{message}");
+    }
+
+    #[test]
+    fn precanceled_token_returns_canceled_error_json() {
+        let token = CancelToken::new();
+        token.cancel();
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "kinematic_clash",
+            "mechanism": {"type": "crank_slider", "crank_mm": 30.0, "rod_mm": 80.0, "angle_deg": 0.0}
+        }"#;
+        let value: Value = serde_json::from_str(&run_json_cancellable(text, &token)).unwrap();
+        assert_eq!(value["status"], "error");
+        assert!(study_was_canceled(&value));
+        let open = CancelToken::new();
+        let ok: Value = serde_json::from_str(&run_json_cancellable(text, &open)).unwrap();
+        assert_eq!(ok["status"], "ok");
     }
 }

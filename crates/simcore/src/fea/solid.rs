@@ -8,6 +8,7 @@
 
 use serde::Serialize;
 
+use crate::cancel::CancelToken;
 use crate::error::{SimError, SimResult};
 use crate::kinematics::{add3, cross, dot3, scale3, sub3};
 use crate::units::{self, nzero};
@@ -75,6 +76,11 @@ pub struct StressSample {
 }
 
 pub fn solve_fea(problem: &FeaProblem) -> SimResult<FeaSolution> {
+    solve_fea_cancellable(problem, CancelToken::never())
+}
+
+pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimResult<FeaSolution> {
+    cancel.check()?;
     let nnodes = problem.nodes_mm.len();
     if nnodes == 0 || (problem.t4.is_empty() && problem.t10.is_empty()) {
         return Err(SimError::new("FEA problem has no elements"));
@@ -126,10 +132,16 @@ pub fn solve_fea(problem: &FeaProblem) -> SimResult<FeaSolution> {
 
     let dmat = elastic_d(e, nu);
     let mut trips = Vec::new();
-    for tet in &problem.t4 {
+    for (i, tet) in problem.t4.iter().enumerate() {
+        if i % 16 == 0 {
+            cancel.check()?;
+        }
         assemble_t4(&problem.nodes_mm, *tet, &dmat, &mut trips)?;
     }
-    for tet in &problem.t10 {
+    for (i, tet) in problem.t10.iter().enumerate() {
+        if i % 8 == 0 {
+            cancel.check()?;
+        }
         assemble_t10(&problem.nodes_mm, *tet, &dmat, &mut trips)?;
     }
     let lower_global = linalg::symmetrize_lower(&trips);
@@ -205,7 +217,7 @@ pub fn solve_fea(problem: &FeaProblem) -> SimResult<FeaSolution> {
         for old in 0..nf {
             perm_rhs[inv[old]] = rhs[old];
         }
-        let x_new = linalg::solve_lower(nf, &perm_lower, &perm_rhs, problem.solver)?;
+        let x_new = linalg::solve_lower_cancellable(nf, &perm_lower, &perm_rhs, problem.solver, cancel)?;
         let mut x_old = vec![0.0; nf];
         for (new, &old) in order.iter().enumerate() {
             x_old[old] = x_new[new];
@@ -253,7 +265,10 @@ pub fn solve_fea(problem: &FeaProblem) -> SimResult<FeaSolution> {
     let mut element_stress = Vec::new();
     let mut nodal_sum = vec![[0.0; 6]; nnodes];
     let mut nodal_count = vec![0u32; nnodes];
-    for tet in &problem.t4 {
+    for (i, tet) in problem.t4.iter().enumerate() {
+        if i % 16 == 0 {
+            cancel.check()?;
+        }
         let stress = t4_stress_at_l(&problem.nodes_mm, *tet, &u, [0.25; 4], &dmat)?;
         element_centroids.push(element_centroid4(&problem.nodes_mm, *tet));
         element_stress.push(stress);
@@ -268,7 +283,10 @@ pub fn solve_fea(problem: &FeaProblem) -> SimResult<FeaSolution> {
             nodal_count[node] += 1;
         }
     }
-    for tet in &problem.t10 {
+    for (i, tet) in problem.t10.iter().enumerate() {
+        if i % 8 == 0 {
+            cancel.check()?;
+        }
         let corners = [tet[0], tet[1], tet[2], tet[3]];
         let stress = t10_stress_at_l(&problem.nodes_mm, *tet, &u, [0.25; 4], &dmat)?;
         element_centroids.push(element_centroid4(&problem.nodes_mm, corners));

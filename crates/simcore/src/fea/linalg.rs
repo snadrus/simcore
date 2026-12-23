@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cancel::CancelToken;
 use crate::error::{SimError, SimResult};
 
 /// Maximum skyline entries (lower triangle, including fill-free envelope).
@@ -102,10 +103,13 @@ impl Skyline {
         self.a[self.off[i] + (j - self.left[i])] = v;
     }
 
-    fn factor_ldlt(&mut self) -> SimResult<Vec<f64>> {
+    fn factor_ldlt(&mut self, cancel: &CancelToken) -> SimResult<Vec<f64>> {
         let n = self.n;
         let mut d = vec![0.0; n];
         for i in 0..n {
+            if i % 32 == 0 {
+                cancel.check()?;
+            }
             for j in self.left[i]..i {
                 let mut sum = 0.0;
                 let k0 = self.left[i].max(self.left[j]);
@@ -222,12 +226,24 @@ impl Csr {
     }
 }
 
+#[allow(dead_code)]
 pub fn solve_lower(
     n: usize,
     lower: &[(u32, u32, f64)],
     rhs: &[f64],
     kind: SolverKind,
 ) -> SimResult<Vec<f64>> {
+    solve_lower_cancellable(n, lower, rhs, kind, CancelToken::never())
+}
+
+pub fn solve_lower_cancellable(
+    n: usize,
+    lower: &[(u32, u32, f64)],
+    rhs: &[f64],
+    kind: SolverKind,
+    cancel: &CancelToken,
+) -> SimResult<Vec<f64>> {
+    cancel.check()?;
     if rhs.len() != n {
         return Err(SimError::new(
             "right-hand side length does not match the system",
@@ -239,15 +255,16 @@ pub fn solve_lower(
     match kind {
         SolverKind::SkylineLdlt => {
             let mut sky = Skyline::from_lower(n, lower)?;
-            let d = sky.factor_ldlt()?;
+            let d = sky.factor_ldlt(cancel)?;
+            cancel.check()?;
             Ok(sky.solve(&d, rhs))
         }
-        SolverKind::PcgJacobi => pcg(&Csr::from_lower(n, lower), rhs, false),
-        SolverKind::PcgSsor => pcg(&Csr::from_lower(n, lower), rhs, true),
+        SolverKind::PcgJacobi => pcg(&Csr::from_lower(n, lower), rhs, false, cancel),
+        SolverKind::PcgSsor => pcg(&Csr::from_lower(n, lower), rhs, true, cancel),
     }
 }
 
-fn pcg(a: &Csr, b: &[f64], ssor: bool) -> SimResult<Vec<f64>> {
+fn pcg(a: &Csr, b: &[f64], ssor: bool, cancel: &CancelToken) -> SimResult<Vec<f64>> {
     let n = a.n;
     for (i, &d) in a.diag.iter().enumerate() {
         if !(d.is_finite() && d > 0.0) {
@@ -267,6 +284,7 @@ fn pcg(a: &Csr, b: &[f64], ssor: bool) -> SimResult<Vec<f64>> {
     let max_iter = (20 * n).max(200);
     let tol = 1e-10;
     for _ in 0..max_iter {
+        cancel.check()?;
         if dot(&r, &r).sqrt() <= tol * bnorm {
             return Ok(x);
         }

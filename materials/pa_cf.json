@@ -1,0 +1,32 @@
+{
+  "id": "pa_cf",
+  "name": "PA-CF (PAHT-CF, FDM, XY)",
+  "category": "polymer",
+  "standard": "Bambu Lab PAHT-CF TDS V3.0",
+  "density_g_cm3": 1.06,
+  "youngs_modulus_mpa": 3860.0,
+  "poissons_ratio": 0.39,
+  "yield_strength_mpa": 92.0,
+  "ultimate_strength_mpa": 92.0,
+  "hdt_c": 194.0,
+  "hdt_load_mpa": 0.45,
+  "print_anisotropy": {
+    "stiffness_z_over_xy": 0.5647668393782384,
+    "strength_z_over_xy": 0.5108695652173914,
+    "xy_youngs_modulus_mpa": 3860.0,
+    "z_youngs_modulus_mpa": 2180.0,
+    "xy_tensile_strength_mpa": 92.0,
+    "z_tensile_strength_mpa": 47.0,
+    "e_xy_mpa": 3860.0,
+    "e_z_mpa": 2180.0,
+    "sigma_t_xy_mpa": 92.0,
+    "sigma_t_z_mpa": 47.0,
+    "elongation_pct": 8.4,
+    "hdt_045_c": 194.0,
+    "hdt_18_c": 170.0,
+    "source": "Bambu Lab PAHT-CF TDS V3.0 (dry, ISO 527 / ISO 75 / ISO 1183)",
+    "nu_assumed": 0.39
+  },
+  "source": "Bambu Lab PAHT-CF TDS V3.0, dry specimens: density 1.06 g/cm3 (ISO 1183), Young's modulus 3860 MPa XY and 2180 MPa Z (ISO 527), tensile strength 92 MPa XY and 47 MPa Z, elongation at break 8.4% XY, HDT 194 C at 0.45 MPa and 170 C at 1.8 MPa (ISO 75). PAHT-CF is the current PA-CF grade. No distinct yield is published, so tensile strength is used for both yield and ultimate. Poisson's ratio 0.39 is an assumed PA12-family value; the TDS does not publish nu. Nominal simulation defaults, not a design allowable.",
+  "schema_version": "1.0.0"
+}

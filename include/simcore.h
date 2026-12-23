@@ -21,6 +21,14 @@
 
 #define SIMCORE_SOLVER 5
 
+#define SIMCORE_CANCELED 6
+
+/**
+ * Opaque, thread-safe cancellation handle. Allocate with
+ * [`simcore_cancel_token_new`] and release with [`simcore_cancel_token_free`].
+ */
+typedef struct SimcoreCancelToken SimcoreCancelToken;
+
 typedef struct SimcoreBuf {
     uint8_t *data;
     size_t len;
@@ -71,6 +79,47 @@ int32_t simcore_materials_json(struct SimcoreBuf *out);
  * `study_json` is a NUL-terminated UTF-8 string or null. `out` is valid or null.
  */
 int32_t simcore_run_json(const char *study_json, struct SimcoreBuf *out);
+
+/**
+ * Allocate a cancellation token. Free it with [`simcore_cancel_token_free`].
+ */
+struct SimcoreCancelToken *simcore_cancel_token_new(void);
+
+/**
+ * Request cancellation. Thread-safe. No-op when `token` is null.
+ *
+ * # Safety
+ * `token` is null or a live token from [`simcore_cancel_token_new`].
+ */
+void simcore_cancel_token_cancel(const struct SimcoreCancelToken *token);
+
+/**
+ * Return whether the token has been cancelled. Null tokens return false.
+ *
+ * # Safety
+ * `token` is null or a live token from [`simcore_cancel_token_new`].
+ */
+bool simcore_cancel_token_is_canceled(const struct SimcoreCancelToken *token);
+
+/**
+ * Release a token from [`simcore_cancel_token_new`]. No-op when `token` is null.
+ *
+ * # Safety
+ * `token` is null or a token previously returned by this library and not yet freed.
+ */
+void simcore_cancel_token_free(struct SimcoreCancelToken *token);
+
+/**
+ * Run one study. `cancel == NULL` is identical to [`simcore_run_json`].
+ * A cancelled token writes the error envelope and returns `SIMCORE_CANCELED`.
+ *
+ * # Safety
+ * `study_json` is a NUL-terminated UTF-8 string or null. `cancel` is null or a
+ * live token. `out` is valid or null.
+ */
+int32_t simcore_run_json_cancellable(const char *study_json,
+                                     const struct SimcoreCancelToken *cancel,
+                                     struct SimcoreBuf *out);
 
 /**
  * Rectangular Euler-Bernoulli plus Cowper shear. Bending-only deflection is separate.

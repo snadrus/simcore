@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cancel;
 pub mod collision;
 pub mod error;
 pub mod fea;
@@ -17,5 +18,6 @@ pub mod oracle;
 pub mod study;
 pub mod units;
 
+pub use cancel::CancelToken;
 pub use error::{SimError, SimResult};
 pub use units::{G_MM_S2, SCHEMA_VERSION, VERSION};
