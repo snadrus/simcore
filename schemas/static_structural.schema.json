@@ -22,6 +22,74 @@
     "build_direction": { "enum": ["xy", "z"] },
     "solver": { "enum": ["skyline_ldlt", "pcg_jacobi", "pcg_ssor"] },
     "materials": { "type": "array", "items": { "$ref": "material.schema.json" } },
+    "print_setup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rot": {
+          "description": "Print orientation. 3x3 row-major matrix or flat 9-vector. Columns are local print axes in world coordinates; column 2 is the build normal. Must satisfy R^T R ≈ I and det(R) ≈ +1.",
+          "oneOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": { "type": "number" }
+              }
+            },
+            {
+              "type": "array",
+              "minItems": 9,
+              "maxItems": 9,
+              "items": { "type": "number" }
+            }
+          ]
+        },
+        "infill_fraction": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "infill_exponent": {
+          "type": "number",
+          "minimum": 0,
+          "description": "E_eff = E * phi^n. Default n = 1 (linear cellular). Gibson-Ashby open-cell foams use n = 2."
+        },
+        "g_xz_mpa": { "type": "number", "exclusiveMinimum": 0 },
+        "nu_xy": { "type": "number", "exclusiveMinimum": -1, "exclusiveMaximum": 1 },
+        "nu_xz": { "type": "number" }
+      }
+    },
+    "element_infill": {
+      "type": "array",
+      "items": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+    },
+    "element_materials": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "string", "minLength": 1 },
+          { "$ref": "material.schema.json" }
+        ]
+      }
+    },
+    "element_regions": { "type": "array", "items": { "type": "string" } },
+    "regions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "infill_fraction": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+          "material_id": { "type": "string", "minLength": 1 },
+          "material": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "$ref": "material.schema.json" }
+            ]
+          }
+        }
+      }
+    },
     "samples": {
       "type": "array",
       "items": {
@@ -78,7 +146,38 @@
             "t4": { "type": "array" },
             "t10": { "type": "array" },
             "constraints": { "type": "array" },
-            "forces_n": { "type": "array" }
+            "forces_n": { "type": "array" },
+            "element_infill": {
+              "type": "array",
+              "items": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+            },
+            "element_materials": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  { "type": "string", "minLength": 1 },
+                  { "$ref": "material.schema.json" }
+                ]
+              }
+            },
+            "element_regions": { "type": "array", "items": { "type": "string" } },
+            "regions": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "infill_fraction": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+                  "material_id": { "type": "string", "minLength": 1 },
+                  "material": {
+                    "oneOf": [
+                      { "type": "string", "minLength": 1 },
+                      { "$ref": "material.schema.json" }
+                    ]
+                  }
+                }
+              }
+            }
           }
         }
       ]

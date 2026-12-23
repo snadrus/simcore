@@ -9,7 +9,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -30,13 +32,23 @@ std::string take(SimcoreBuf *buf) {
     return text;
 }
 
+std::string read_study(const char *path) {
+    std::ifstream in(path);
+    if (!in) {
+        return {};
+    }
+    std::ostringstream out;
+    out << in.rdbuf();
+    return out.str();
+}
+
 }  // namespace
 
 int main() {
     SimcoreBuf version{};
     expect(simcore_version(&version) == SIMCORE_OK, "version status");
     const std::string version_text = take(&version);
-    expect(version_text.find("0.3.0") != std::string::npos, "version text");
+    expect(version_text.find("0.4.0") != std::string::npos, "version text");
 
     double deflection = 0.0;
     double bending = 0.0;
@@ -259,6 +271,37 @@ int main() {
                                  50.0, 0.001, slider_token, &canceled_travel) == SIMCORE_CANCELED,
            "pre-canceled slider bisection");
     simcore_cancel_token_free(slider_token);
+
+    std::string shell_core = read_study("examples/studies/pa_cf_shell_core_t10.json");
+    if (shell_core.empty()) {
+        shell_core = read_study("../studies/pa_cf_shell_core_t10.json");
+    }
+    if (shell_core.empty()) {
+        shell_core = read_study("../../examples/studies/pa_cf_shell_core_t10.json");
+    }
+    expect(!shell_core.empty(), "PA-CF shell+core T10 study file");
+    SimcoreBuf shell_body{};
+    expect(simcore_run_json_cancellable(shell_core.c_str(), nullptr, &shell_body) == SIMCORE_OK,
+           "PA-CF shell+core T10 status");
+    const std::string shell_json = take(&shell_body);
+    expect(shell_json.find("\"status\":\"ok\"") != std::string::npos, "PA-CF shell+core T10 ok");
+    expect(shell_json.find("transversely_isotropic") != std::string::npos,
+           "PA-CF shell+core constitutive");
+    expect(shell_json.find("\"e_xy_mpa\":3860") != std::string::npos, "PA-CF E_xy in print_setup");
+    expect(shell_json.find("\"e_z_mpa\":2180") != std::string::npos, "PA-CF E_z in print_setup");
+    expect(shell_json.find("rho_eff = rho * phi") != std::string::npos, "infill density law");
+    SimcoreBuf shell_repeat{};
+    expect(simcore_run_json(shell_core.c_str(), &shell_repeat) == SIMCORE_OK,
+           "PA-CF shell+core repeat status");
+    expect(take(&shell_repeat) == shell_json, "PA-CF shell+core is bit-deterministic");
+
+    const char *bad_rot =
+        R"({"schema_version":"1.0.0","study_type":"static_structural","material_id":"pa_cf","print_setup":{"rot":[[-1,0,0],[0,1,0],[0,0,1]]},"model":{"kind":"cantilever_rect","length_mm":40.0,"width_mm":8.0,"height_mm":8.0,"load_n":20.0,"nx":2,"ny":1,"nz":1,"element":"t4"}})";
+    SimcoreBuf bad_body{};
+    expect(simcore_run_json(bad_rot, &bad_body) == SIMCORE_OK, "invalid rot still returns a body");
+    const std::string bad_json = take(&bad_body);
+    expect(bad_json.find("\"status\":\"error\"") != std::string::npos, "reflection rot is an error");
+    expect(bad_json.find("det") != std::string::npos, "reflection error names det(R)");
 
     if (failures != 0) {
         std::cerr << failures << " cpp_smoke checks failed\n";

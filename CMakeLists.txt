@@ -6,9 +6,9 @@
 cmake_minimum_required(VERSION 3.16)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(simcore VERSION 0.3.0 LANGUAGES C CXX)
+    project(simcore VERSION 0.4.0 LANGUAGES C CXX)
 else()
-    project(simcore VERSION 0.3.0 LANGUAGES C CXX)
+    project(simcore VERSION 0.4.0 LANGUAGES C CXX)
 endif()
 
 set(SIMCORE_CARGO_PROFILE "release" CACHE STRING "Cargo profile used to build simcore-ffi (release or dev)")

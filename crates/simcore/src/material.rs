@@ -102,6 +102,15 @@ pub struct PrintAnisotropy {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nu_assumed: Option<f64>,
+    /// In-plane Poisson ratio. Defaults to `nu_assumed` / card `poissons_ratio`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nu_xy: Option<f64>,
+    /// Poisson ratio coupling in-plane stress to build-direction strain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nu_xz: Option<f64>,
+    /// Transverse shear modulus. Defaults to `E_xy E_z / (E_xy + E_z + 2 nu_xz E_z)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g_xz_mpa: Option<f64>,
 }
 
 impl PrintAnisotropy {
@@ -372,6 +381,18 @@ pub fn validate_material(mat: &Material) -> SimResult<()> {
                         "nu_assumed must lie in (-1, 0.5) for compressible isotropic elasticity",
                     ));
                 }
+            }
+            if let Some(nu) = aniso.nu_xy {
+                let nu = units::require_finite("nu_xy", nu)?;
+                if nu.abs() >= 1.0 {
+                    return Err(SimError::new("nu_xy must satisfy |nu_xy| < 1"));
+                }
+            }
+            if let Some(nu) = aniso.nu_xz {
+                units::require_finite("nu_xz", nu)?;
+            }
+            if let Some(g) = aniso.g_xz_mpa {
+                units::require_positive("g_xz_mpa", g)?;
             }
             if mat.cnc_cutting.is_some() {
                 return Err(SimError::new(format!(

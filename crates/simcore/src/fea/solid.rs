@@ -44,6 +44,9 @@ pub struct FeaProblem {
     pub constraints: Vec<Constraint>,
     pub forces_n: Vec<[f64; 3]>,
     pub solver: SolverKind,
+    /// World-frame 6×6 stiffness per element, T4 then T10. `None` keeps the
+    /// 0.3.0 isotropic Lamé matrix from `youngs_modulus_mpa` and `poissons_ratio`.
+    pub element_d: Option<Vec<[[f64; 6]; 6]>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,18 +134,44 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
     }
 
     let dmat = elastic_d(e, nu);
+    let n_elem = problem.t4.len() + problem.t10.len();
+    if let Some(tables) = &problem.element_d {
+        if tables.len() != n_elem {
+            return Err(SimError::new(format!(
+                "element_d length {} != element count {n_elem}",
+                tables.len()
+            )));
+        }
+        for (i, d) in tables.iter().enumerate() {
+            for r in 0..6 {
+                for c in 0..6 {
+                    units::require_finite(&format!("element_d[{i}][{r}][{c}]"), d[r][c])?;
+                }
+            }
+        }
+    }
     let mut trips = Vec::new();
     for (i, tet) in problem.t4.iter().enumerate() {
         if i % 16 == 0 {
             cancel.check()?;
         }
-        assemble_t4(&problem.nodes_mm, *tet, &dmat, &mut trips)?;
+        assemble_t4(
+            &problem.nodes_mm,
+            *tet,
+            element_dmat(problem, &dmat, i),
+            &mut trips,
+        )?;
     }
     for (i, tet) in problem.t10.iter().enumerate() {
         if i % 8 == 0 {
             cancel.check()?;
         }
-        assemble_t10(&problem.nodes_mm, *tet, &dmat, &mut trips)?;
+        assemble_t10(
+            &problem.nodes_mm,
+            *tet,
+            element_dmat(problem, &dmat, problem.t4.len() + i),
+            &mut trips,
+        )?;
     }
     let lower_global = linalg::symmetrize_lower(&trips);
 
@@ -270,13 +299,14 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
         if i % 16 == 0 {
             cancel.check()?;
         }
-        let stress = t4_stress_at_l(&problem.nodes_mm, *tet, &u, [0.25; 4], &dmat)?;
+        let d_el = element_dmat(problem, &dmat, i);
+        let stress = t4_stress_at_l(&problem.nodes_mm, *tet, &u, [0.25; 4], d_el)?;
         element_centroids.push(element_centroid4(&problem.nodes_mm, *tet));
         element_stress.push(stress);
         for local in 0..4 {
             let mut l = [0.0; 4];
             l[local] = 1.0;
-            let s = t4_stress_at_l(&problem.nodes_mm, *tet, &u, l, &dmat)?;
+            let s = t4_stress_at_l(&problem.nodes_mm, *tet, &u, l, d_el)?;
             let node = tet[local] as usize;
             for k in 0..6 {
                 nodal_sum[node][k] += s[k];
@@ -289,11 +319,12 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
             cancel.check()?;
         }
         let corners = [tet[0], tet[1], tet[2], tet[3]];
-        let stress = t10_stress_at_l(&problem.nodes_mm, *tet, &u, [0.25; 4], &dmat)?;
+        let d_el = element_dmat(problem, &dmat, problem.t4.len() + i);
+        let stress = t10_stress_at_l(&problem.nodes_mm, *tet, &u, [0.25; 4], d_el)?;
         element_centroids.push(element_centroid4(&problem.nodes_mm, corners));
         element_stress.push(stress);
         for local in 0..10 {
-            let s = t10_stress_at_l(&problem.nodes_mm, *tet, &u, t10_node_l(local), &dmat)?;
+            let s = t10_stress_at_l(&problem.nodes_mm, *tet, &u, t10_node_l(local), d_el)?;
             let node = tet[local] as usize;
             for k in 0..6 {
                 nodal_sum[node][k] += s[k];
@@ -364,18 +395,30 @@ pub fn stress_at_point(
     let dmat = elastic_d(problem.youngs_modulus_mpa, problem.poissons_ratio);
     let mut sum = [0.0; 6];
     let mut count = 0usize;
-    for tet in &problem.t4 {
+    for (i, tet) in problem.t4.iter().enumerate() {
         if let Some(l) = barycentric(&problem.nodes_mm, [tet[0], tet[1], tet[2], tet[3]], point)? {
-            let s = t4_stress_at_l(&problem.nodes_mm, *tet, &solved.displacements_mm, l, &dmat)?;
+            let s = t4_stress_at_l(
+                &problem.nodes_mm,
+                *tet,
+                &solved.displacements_mm,
+                l,
+                element_dmat(problem, &dmat, i),
+            )?;
             for k in 0..6 {
                 sum[k] += s[k];
             }
             count += 1;
         }
     }
-    for tet in &problem.t10 {
+    for (i, tet) in problem.t10.iter().enumerate() {
         if let Some(l) = barycentric(&problem.nodes_mm, [tet[0], tet[1], tet[2], tet[3]], point)? {
-            let s = t10_stress_at_l(&problem.nodes_mm, *tet, &solved.displacements_mm, l, &dmat)?;
+            let s = t10_stress_at_l(
+                &problem.nodes_mm,
+                *tet,
+                &solved.displacements_mm,
+                l,
+                element_dmat(problem, &dmat, problem.t4.len() + i),
+            )?;
             for k in 0..6 {
                 sum[k] += s[k];
             }
@@ -553,6 +596,7 @@ pub fn cantilever_rect_problem(
         constraints,
         forces_n: forces,
         solver,
+        element_d: None,
     })
 }
 
@@ -626,6 +670,7 @@ pub fn lame_quarter_problem(
         constraints,
         forces_n: forces,
         solver,
+        element_d: None,
     })
 }
 
@@ -706,6 +751,17 @@ fn check_ids<const N: usize>(ids: [u32; N], nnodes: usize) -> SimResult<()> {
         }
     }
     Ok(())
+}
+
+fn element_dmat<'a>(
+    problem: &'a FeaProblem,
+    isotropic: &'a [[f64; 6]; 6],
+    index: usize,
+) -> &'a [[f64; 6]; 6] {
+    match &problem.element_d {
+        Some(tables) => &tables[index],
+        None => isotropic,
+    }
 }
 
 fn elastic_d(e: f64, nu: f64) -> [[f64; 6]; 6] {
@@ -1126,6 +1182,7 @@ mod tests {
             yield_strength_mpa: 300.0,
             constraints,
             solver: SolverKind::SkylineLdlt,
+            element_d: None,
         };
         let solved = solve_fea(&problem).unwrap();
         assert!(
