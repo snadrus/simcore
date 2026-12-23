@@ -65,7 +65,7 @@ simcore {version} — mechanics core (mm, N, MPa)
   simcore help
 
 stdio reads one JSON-RPC 2.0 object per line and writes one response per line.
-Methods: version, materials, material, run, oracles, clearance, shutdown.
+Methods: version, materials, material, run, oracles, clearance, clearance_detail, batch_clearance, shutdown.
 ",
         version = simcore::VERSION
     );
@@ -257,6 +257,14 @@ fn dispatch(method: &str, params: &Value, id: &Value) -> String {
             Ok(value) => rpc_ok(id, value),
             Err(message) => rpc_error(id.clone(), -32602, &message),
         },
+        "clearance_detail" => match clearance_detail_params(params) {
+            Ok(value) => rpc_ok(id, value),
+            Err(message) => rpc_error(id.clone(), -32602, &message),
+        },
+        "batch_clearance" => match batch_clearance_params(params) {
+            Ok(value) => rpc_ok(id, value),
+            Err(message) => rpc_error(id.clone(), -32602, &message),
+        },
         "" => rpc_error(id.clone(), -32600, "method is required"),
         other => rpc_error(id.clone(), -32601, &format!("unknown method '{other}'")),
     }
@@ -274,6 +282,33 @@ fn clearance_params(params: &Value) -> Result<Value, String> {
         "tag_a": hit.tag_a,
         "tag_b": hit.tag_b,
     }))
+}
+
+fn clearance_detail_params(params: &Value) -> Result<Value, String> {
+    let mesh_a = mesh_field(params, "vertices_a", "triangles_a")?;
+    let mesh_b = mesh_field(params, "vertices_b", "triangles_b")?;
+    let hit = collision::clearance_detail(&mesh_a, &mesh_b).map_err(|err| err.message)?;
+    serde_json::to_value(hit).map_err(|err| err.to_string())
+}
+
+fn batch_clearance_params(params: &Value) -> Result<Value, String> {
+    let bodies: Vec<collision::BatchBody> = serde_json::from_value(
+        params
+            .get("bodies")
+            .cloned()
+            .ok_or_else(|| "bodies is required".to_string())?,
+    )
+    .map_err(|err| format!("bodies: {err}"))?;
+    let fit = params
+        .get("fit_tolerance_mm")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let ignore = params
+        .get("ignore_smaller_than_mm")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let hit = collision::batch_clearance(&bodies, fit, ignore).map_err(|err| err.message)?;
+    serde_json::to_value(hit).map_err(|err| err.to_string())
 }
 
 fn mesh_field(params: &Value, verts_key: &str, tris_key: &str) -> Result<TriangleMesh, String> {

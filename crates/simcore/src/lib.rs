@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assembly;
 pub mod cancel;
 pub mod collision;
 pub mod error;

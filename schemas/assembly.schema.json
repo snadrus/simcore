@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "assembly.schema.json",
+  "title": "Multi-body assembly with joints, couplers, and mates",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "study_type", "bodies"],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "study_type": { "const": "assembly" },
+    "bodies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "fixed": { "type": "boolean" },
+          "origin_mm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "rotation": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number" } }
+        }
+      }
+    },
+    "joints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "parent", "child", "joint"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "parent": { "type": "string", "minLength": 1 },
+          "child": { "type": "string", "minLength": 1 },
+          "joint": { "type": "object", "required": ["type"] }
+        }
+      }
+    },
+    "couplers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "driver", "driven", "ratio", "kind"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "driver": { "type": "string", "minLength": 1 },
+          "driven": { "type": "string", "minLength": 1 },
+          "ratio": { "type": "number" },
+          "kind": { "enum": ["rot_to_trans", "rot_to_rot", "trans_to_trans"] }
+        }
+      }
+    },
+    "mates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "type", "body_a", "body_b"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "type": { "enum": ["distance", "angle"] },
+          "body_a": { "type": "string", "minLength": 1 },
+          "body_b": { "type": "string", "minLength": 1 },
+          "point_a_mm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "point_b_mm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "axis_a": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "axis_b": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+          "value": { "type": "number" },
+          "min": { "type": "number" },
+          "max": { "type": "number" }
+        }
+      }
+    }
+  }
+}

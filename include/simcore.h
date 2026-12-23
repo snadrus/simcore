@@ -235,6 +235,91 @@ int32_t simcore_bisect_revolute(const double *vertices,
                                 double precision_deg,
                                 double *angle_deg);
 
+/**
+ * Closest-point clearance with triangle indices and clashing pairs, as JSON.
+ *
+ * # Safety
+ * Mesh pointers follow [`simcore_mesh_clearance`]. `cancel` is null or live. `out` is valid or null.
+ */
+int32_t simcore_mesh_clearance_detail(const double *vertices_a,
+                                      size_t nvert_a,
+                                      const uint32_t *triangles_a,
+                                      size_t ntri_a,
+                                      const double *vertices_b,
+                                      size_t nvert_b,
+                                      const uint32_t *triangles_b,
+                                      size_t ntri_b,
+                                      const struct SimcoreCancelToken *cancel,
+                                      struct SimcoreBuf *out);
+
+/**
+ * Transform-aware pairwise clearance. `request_json` is a `mesh_clearance` study or `{bodies,...}`.
+ *
+ * # Safety
+ * `request_json` is UTF-8 or null. `cancel` is null or live. `out` is valid or null.
+ */
+int32_t simcore_mesh_clearance_batch(const char *request_json,
+                                     const struct SimcoreCancelToken *cancel,
+                                     struct SimcoreBuf *out);
+
+/**
+ * Contact travel of a slider along an arbitrary axis.
+ *
+ * # Safety
+ * Mesh pointers follow [`simcore_mesh_clearance`]. `cancel` is null or live. `travel_mm` is valid or null.
+ */
+int32_t simcore_bisect_slider(const double *vertices,
+                              size_t nvert,
+                              const uint32_t *triangles,
+                              size_t ntri,
+                              const double *fixed_vertices,
+                              size_t nvert_fixed,
+                              const uint32_t *fixed_triangles,
+                              size_t ntri_fixed,
+                              double axis_x,
+                              double axis_y,
+                              double axis_z,
+                              double clear_mm,
+                              double clash_mm,
+                              double precision_mm,
+                              const struct SimcoreCancelToken *cancel,
+                              double *travel_mm);
+
+/**
+ * Coupled sweep bisection. `kind` is `rot_to_trans`, `rot_to_rot`, or `trans_to_trans`.
+ *
+ * # Safety
+ * Mesh pointers follow [`simcore_mesh_clearance`]. `kind` is UTF-8. `cancel` is null or live.
+ */
+int32_t simcore_bisect_coupled(const double *vertices,
+                               size_t nvert,
+                               const uint32_t *triangles,
+                               size_t ntri,
+                               const double *fixed_vertices,
+                               size_t nvert_fixed,
+                               const uint32_t *fixed_triangles,
+                               size_t ntri_fixed,
+                               const char *kind,
+                               double origin_x,
+                               double origin_y,
+                               double origin_z,
+                               double axis_x,
+                               double axis_y,
+                               double axis_z,
+                               double driven_origin_x,
+                               double driven_origin_y,
+                               double driven_origin_z,
+                               double driven_axis_x,
+                               double driven_axis_y,
+                               double driven_axis_z,
+                               double ratio,
+                               double clear,
+                               double clash,
+                               double precision,
+                               const struct SimcoreCancelToken *cancel,
+                               double *driver_value,
+                               double *driven_value);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

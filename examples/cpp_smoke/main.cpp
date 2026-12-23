@@ -36,7 +36,7 @@ int main() {
     SimcoreBuf version{};
     expect(simcore_version(&version) == SIMCORE_OK, "version status");
     const std::string version_text = take(&version);
-    expect(version_text.find("0.2.0") != std::string::npos, "version text");
+    expect(version_text.find("0.3.0") != std::string::npos, "version text");
 
     double deflection = 0.0;
     double bending = 0.0;
@@ -208,6 +208,57 @@ int main() {
         simcore_cancel_token_free(live);
     }
     expect(threaded_cancel, "threaded cancel landed during FEA");
+
+    SimcoreBuf detail{};
+    expect(simcore_mesh_clearance_detail(separated_a, 3, tri, 1, separated_b, 3, tri, 1, nullptr,
+                                         &detail) == SIMCORE_OK,
+           "clearance detail status");
+    const std::string detail_json = take(&detail);
+    expect(detail_json.find("\"tri_a\":0") != std::string::npos, "clearance detail tri_a");
+    expect(detail_json.find("\"distance_mm\":1.5") != std::string::npos, "clearance detail distance");
+
+    const double block_v[] = {0.0, -5.0, -5.0, 10.0, -5.0, -5.0, 10.0, 5.0, -5.0, 0.0, 5.0, -5.0,
+                              0.0, -5.0, 5.0,  10.0, -5.0, 5.0,  10.0, 5.0, 5.0,  0.0, 5.0, 5.0};
+    const double wall_v[] = {50.0, -5.0, -5.0, 60.0, -5.0, -5.0, 60.0, 5.0, -5.0, 50.0, 5.0, -5.0,
+                             50.0, -5.0, 5.0,  60.0, -5.0, 5.0,  60.0, 5.0, 5.0,  50.0, 5.0, 5.0};
+    double travel = 0.0;
+    expect(simcore_bisect_slider(block_v, 8, stop_t, 12, wall_v, 8, stop_t, 12, 1.0, 0.0, 0.0, 0.0,
+                                 50.0, 0.001, nullptr, &travel) == SIMCORE_OK,
+           "bisect_slider status");
+    expect(std::abs(travel - 40.0) <= 0.001, "slider contact near 40 mm");
+
+    double driver = 0.0;
+    double driven = 0.0;
+    expect(simcore_bisect_coupled(flap_v, 3, flap_t, 1, stop_v, 8, stop_t, 12, "rot_to_rot", 0.0, 0.0,
+                                  0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 45.0,
+                                  0.01, nullptr, &driver, &driven) == SIMCORE_OK,
+           "bisect_coupled status");
+    expect(std::abs(driver - 30.0) <= 0.01, "coupled flap contact near 30 deg");
+
+    const char *batch =
+        R"({"bodies":[{"id":"a","vertices_mm":[[0,0,0],[10,0,0],[10,10,0],[0,10,0],[0,0,10],[10,0,10],[10,10,10],[0,10,10]],"triangles":[[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[3,6,2],[3,7,6],[0,7,3],[0,4,7],[1,2,6],[1,6,5]]},{"id":"b","vertices_mm":[[0,0,0],[10,0,0],[10,10,0],[0,10,0],[0,0,10],[10,0,10],[10,10,10],[0,10,10]],"triangles":[[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[3,6,2],[3,7,6],[0,7,3],[0,4,7],[1,2,6],[1,6,5]],"translation_mm":[12,0,0]}],"fit_tolerance_mm":0.25})";
+    SimcoreBuf batch_body{};
+    expect(simcore_mesh_clearance_batch(batch, nullptr, &batch_body) == SIMCORE_OK, "batch status");
+    const std::string batch_json = take(&batch_body);
+    expect(batch_json.find("\"class\":\"clear\"") != std::string::npos, "batch class clear");
+
+    const char *assembly =
+        R"({"schema_version":"1.0.0","study_type":"assembly","bodies":[{"id":"ground","fixed":true},{"id":"screw","fixed":false},{"id":"nut","fixed":false}],"joints":[{"id":"spin","parent":"ground","child":"screw","joint":{"type":"revolute","origin_mm":[0,0,0],"axis":[0,0,1],"angle_deg":360,"min_deg":-3600,"max_deg":3600}},{"id":"travel","parent":"ground","child":"nut","joint":{"type":"slider","origin_mm":[0,0,0],"axis":[1,0,0],"displacement_mm":0,"min_mm":-100,"max_mm":100}}],"couplers":[{"id":"lead","driver":"spin","driven":"travel","ratio":0.013888888888888888,"kind":"rot_to_trans"}]})";
+    SimcoreBuf assembly_body{};
+    expect(simcore_run_json(assembly, &assembly_body) == SIMCORE_OK, "assembly json status");
+    const std::string assembly_json = take(&assembly_body);
+    expect(assembly_json.find("\"status\":\"ok\"") != std::string::npos ||
+               assembly_json.find("\"status\":\"under_constrained\"") != std::string::npos,
+           "assembly json produced a body");
+    expect(assembly_json.find("driven_value") != std::string::npos, "assembly coupler result");
+
+    SimcoreCancelToken *slider_token = simcore_cancel_token_new();
+    simcore_cancel_token_cancel(slider_token);
+    double canceled_travel = 0.0;
+    expect(simcore_bisect_slider(block_v, 8, stop_t, 12, wall_v, 8, stop_t, 12, 1.0, 0.0, 0.0, 0.0,
+                                 50.0, 0.001, slider_token, &canceled_travel) == SIMCORE_CANCELED,
+           "pre-canceled slider bisection");
+    simcore_cancel_token_free(slider_token);
 
     if (failures != 0) {
         std::cerr << failures << " cpp_smoke checks failed\n";

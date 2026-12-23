@@ -40,6 +40,23 @@ impl Iso {
         add3(self.origin_mm, quat_rotate(self.rotation, p))
     }
 
+    pub fn transform_vector(self, v: [f64; 3]) -> [f64; 3] {
+        quat_rotate(self.rotation, v)
+    }
+
+    pub fn inverse(self) -> Iso {
+        let qi = [
+            self.rotation[0],
+            -self.rotation[1],
+            -self.rotation[2],
+            -self.rotation[3],
+        ];
+        Iso {
+            rotation: canon_quat(qi),
+            origin_mm: sanitize3(quat_rotate(qi, scale3(self.origin_mm, -1.0))),
+        }
+    }
+
     /// Row-major 4×4, last column is the translation.
     pub fn matrix(&self) -> [[f64; 4]; 4] {
         let r = quat_to_mat3(self.rotation);
@@ -186,6 +203,14 @@ struct Prepared {
 }
 
 pub fn solve_chain(links: &[LinkInput]) -> SimResult<ChainSolution> {
+    solve_chain_cancellable(links, crate::cancel::CancelToken::never())
+}
+
+pub fn solve_chain_cancellable(
+    links: &[LinkInput],
+    cancel: &crate::cancel::CancelToken,
+) -> SimResult<ChainSolution> {
+    cancel.check()?;
     if links.is_empty() {
         return Err(SimError::new("kinematic chain is empty"));
     }
@@ -302,6 +327,7 @@ pub fn solve_chain(links: &[LinkInput]) -> SimResult<ChainSolution> {
     let mut limit_reached = false;
 
     for id in &order {
+        cancel.check()?;
         let item = by_id.get(id).unwrap();
         let (frame, joint_state, angle) = if item.parent.is_none() {
             (

@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "mesh_clearance.schema.json",
+  "title": "Mesh clearance detail and transform-aware batch query",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "study_type"],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "study_type": { "const": "mesh_clearance" },
+    "fit_tolerance_mm": { "type": "number", "minimum": 0 },
+    "ignore_smaller_than_mm": { "type": "number", "minimum": 0 },
+    "vertices_a": {
+      "type": "array",
+      "items": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+    },
+    "triangles_a": {
+      "type": "array",
+      "items": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "integer", "minimum": 0 } }
+    },
+    "vertices_b": {
+      "type": "array",
+      "items": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+    },
+    "triangles_b": {
+      "type": "array",
+      "items": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "integer", "minimum": 0 } }
+    },
+    "bodies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "vertices_mm", "triangles"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "vertices_mm": {
+            "type": "array",
+            "items": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+          },
+          "triangles": {
+            "type": "array",
+            "items": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "integer", "minimum": 0 } }
+          },
+          "face_tags": { "type": "array", "items": { "type": "integer" } },
+          "matrix": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number" } }
+          },
+          "rotation": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+          },
+          "translation_mm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+        }
+      }
+    }
+  }
+}

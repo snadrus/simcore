@@ -17,7 +17,7 @@ fails the build on a dependency that is only available under GPL, LGPL, AGPL,
 SSPL, or EUPL.
 
 Units are millimetres, newtons, and megapascals everywhere, including the C
-ABI and the JSON documents. Version `0.2.0` is a kernel with a locked oracle
+ABI and the JSON documents. Version `0.3.0` is a kernel with a locked oracle
 suite, not a mesher and not a nonlinear production solver. The
 [comparison](#how-this-compares) section states that boundary in the open.
 
@@ -191,14 +191,27 @@ flag is independent of `clash`.
 `mechanism: { "type": "crank_slider", ... }` solves the chain and also reports
 the closed form `r cos θ + sqrt(l² − (r sin θ)²)`.
 
+`study_type: "assembly"` solves a multi-body set of rigid frames. Joints keep
+the same seven types. A coupler `{kind, ratio, driver, driven}` maps
+`rot_to_trans` (lead screw), `rot_to_rot` (gear), or `trans_to_trans` (rack)
+with an exact ratio. Distance and angle mates accept an optional target
+`value` and optional `min` / `max`. The result reports body frames, remaining
+DOFs, constraint residual, limit diagnostics, and `ok`,
+`under_constrained`, or `over_constrained`.
+
 Clearance is a median-split AABB BVH over double-precision triangles. The split
 key is centroid coordinate, then triangle index. Distance is the minimum of
 vertex–triangle and edge–edge distances, with segment–triangle tests for
-piercing. Distance ≤ 1e-8 mm is a clash. Contact bisection (`bisect_revolute`,
-`bisect_slider`) searches a bracket whose ends are one clear sample and one
-clashing sample, down to 0.01° or 0.001 mm. Two coaxial regular polygonal
-shells of equal facet count have chord-to-chord gap `Δr cos(π / n)`, which is
-the exact minimum the BVH is checked against.
+piercing. Distance ≤ 1e-8 mm is a clash. `clearance_detail` also returns the
+closest points, the closest triangle indices, and every clashing triangle
+pair in sorted order. Batch clearance applies a rigid 4×4 (or 3×3 rotation
+plus translation) to each body and classifies each pair as `clash`,
+`coincident`, `fit`, or `clear`. Contact bisection (`bisect_revolute`,
+`bisect_slider`, coupled `rot_to_trans` / `rot_to_rot` / `trans_to_trans`)
+searches a bracket whose ends are one clear sample and one clashing sample,
+down to 0.01° or 0.001 mm. Two coaxial regular polygonal shells of equal
+facet count have chord-to-chord gap `Δr cos(π / n)`, which is the exact
+minimum the BVH is checked against.
 
 ## Structural solver
 
@@ -245,7 +258,7 @@ same document. Schemas live in `schemas/`.
 ```json
 {
   "schema_version": "1.0.0",
-  "study_type": "kinematic_clash | static_structural | cnc_cutting",
+  "study_type": "kinematic_clash | static_structural | cnc_cutting | mesh_clearance | assembly",
   "status": "ok | limit_reached | clash | clash+limit_reached | error",
   "limit_reached": false,
   "clash": false,
@@ -370,7 +383,7 @@ include(FetchContent)
 FetchContent_Declare(
     simcore
     GIT_REPOSITORY https://github.com/snadrus/simcore.git
-    GIT_TAG v0.2.0
+    GIT_TAG v0.3.0
 )
 FetchContent_MakeAvailable(simcore)
 target_link_libraries(solidexpress PRIVATE simcore::ffi)
@@ -487,10 +500,18 @@ int32_t simcore_bisect_revolute(
     double origin_x, double origin_y, double origin_z,
     double axis_x, double axis_y, double axis_z,
     double clear_deg, double clash_deg, double precision_deg, double *angle_deg);
+int32_t simcore_mesh_clearance_detail(..., const SimcoreCancelToken *cancel, SimcoreBuf *out);
+int32_t simcore_mesh_clearance_batch(const char *request_json,
+    const SimcoreCancelToken *cancel, SimcoreBuf *out);
+int32_t simcore_bisect_slider(..., double axis_x, double axis_y, double axis_z,
+    double clear_mm, double clash_mm, double precision_mm,
+    const SimcoreCancelToken *cancel, double *travel_mm);
+int32_t simcore_bisect_coupled(..., const char *kind, ...,
+    const SimcoreCancelToken *cancel, double *driver_value, double *driven_value);
 ```
 
-Slider bisection is available as `collision::bisect_slider` in Rust. It is not
-a separate C symbol in this header.
+`0.1.0` and `0.2.0` symbols stay in the header. A `NULL` cancel token matches
+the uncancellable path.
 
 </details>
 
@@ -504,7 +525,8 @@ wasm-pack build crates/simcore-wasm --target web --release
 ```
 
 Exports: `version`, `materials_json`, `run_json`, `crank_slider_x`,
-`cantilever_rect_bending_mm`, `mesh_clearance_json`. `run_json` accepts the
+`cantilever_rect_bending_mm`, `mesh_clearance_json`,
+`mesh_clearance_detail_json`. `run_json` accepts the
 same document as the CLI and the C ABI and does not emit NaN. The numeric
 helpers return NaN when the input is rejected. Packed meshes are xyz doubles
 and triangle index triples.
@@ -551,7 +573,8 @@ simcore oracles [--json]
 `stdio` reads one JSON-RPC 2.0 object per line and writes one response per
 line. Methods: `version`, `materials`, `material` (`{"id":"pla"}`), `run` (the
 study object, `{"study": ...}`, or a JSON string), `oracles`, `clearance`
-(`vertices_a`, `triangles_a`, `vertices_b`, `triangles_b`), `shutdown`.
+(`vertices_a`, `triangles_a`, `vertices_b`, `triangles_b`),
+`clearance_detail`, `batch_clearance`, `shutdown`.
 
 ```bash
 cargo run -p simcore-cli -- run examples/studies/crank_slider.json
@@ -593,7 +616,7 @@ against.
 
 ### Current boundary
 
-This is the honest scope of `0.2.0`. Items here are the roadmap, not silent
+This is the honest scope of `0.3.0`. Items here are the roadmap, not silent
 features.
 
 - Callers bring a tetrahedral mesh, or use the two structured generators

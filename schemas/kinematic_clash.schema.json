@@ -58,7 +58,11 @@
       "type": "object",
       "required": ["kind", "moving", "fixed", "clear", "clash", "precision"],
       "properties": {
-        "kind": { "enum": ["revolute", "slider"] },
+        "kind": { "enum": ["revolute", "slider", "coupled"] },
+        "coupling": { "enum": ["rot_to_trans", "rot_to_rot", "trans_to_trans"] },
+        "driven_origin_mm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+        "driven_axis": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+        "ratio": { "type": "number" },
         "moving": { "type": "string" },
         "fixed": { "type": "string" },
         "origin_mm": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
@@ -78,6 +82,11 @@
         "rod_mm": { "type": "number", "exclusiveMinimum": 0 },
         "angle_deg": { "type": "number" }
       }
-    }
+    },
+    "clearance_detail": { "type": "boolean" },
+    "bodies": { "type": "array" },
+    "joints": { "type": "array" },
+    "couplers": { "type": "array" },
+    "mates": { "type": "array" }
   }
 }
