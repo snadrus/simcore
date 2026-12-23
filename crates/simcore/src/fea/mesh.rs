@@ -222,6 +222,25 @@ const T10_FACES: [[usize; 6]; 4] = [
     [1, 2, 3, 5, 9, 8],
 ];
 
+pub fn boundary_t4(tets: &[[u32; 4]]) -> Vec<[u32; 3]> {
+    let mut map = BTreeMap::<[u32; 3], (i32, [u32; 3])>::new();
+    for tet in tets {
+        for local in [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]] {
+            let face = [tet[local[0]], tet[local[1]], tet[local[2]]];
+            let mut key = face;
+            key.sort_unstable();
+            if let Some(entry) = map.get_mut(&key) {
+                entry.0 += 1;
+            } else {
+                map.insert(key, (1, face));
+            }
+        }
+    }
+    map.into_iter()
+        .filter_map(|(_, (count, face))| if count == 1 { Some(face) } else { None })
+        .collect()
+}
+
 pub fn boundary_t10(tets: &[[u32; 10]]) -> Vec<[u32; 6]> {
     let mut map: BTreeMap<[u32; 3], (i32, [u32; 6], [u32; 4])> = BTreeMap::new();
     for tet in tets {

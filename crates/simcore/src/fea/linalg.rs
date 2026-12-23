@@ -22,16 +22,22 @@ pub enum SolverKind {
     SkylineLdlt,
     PcgJacobi,
     PcgSsor,
+    /// Skyline LDLᵀ when the envelope fits, otherwise sparse PCG.
+    Auto,
+    /// CSR conjugate gradient with IC(0), falling back to block-Jacobi 3×3.
+    SparsePcg,
 }
 
 impl SolverKind {
     pub fn parse(text: &str) -> SimResult<Self> {
         match text {
-            "skyline_ldlt" => Ok(Self::SkylineLdlt),
+            "skyline_ldlt" | "skyline" => Ok(Self::SkylineLdlt),
             "pcg_jacobi" => Ok(Self::PcgJacobi),
             "pcg_ssor" => Ok(Self::PcgSsor),
+            "auto" => Ok(Self::Auto),
+            "sparse_pcg" => Ok(Self::SparsePcg),
             other => Err(SimError::new(format!(
-                "unknown solver '{other}', expected skyline_ldlt, pcg_jacobi, or pcg_ssor"
+                "unknown solver '{other}', expected skyline_ldlt, skyline, pcg_jacobi, pcg_ssor, auto, or sparse_pcg"
             ))),
         }
     }
@@ -41,7 +47,13 @@ impl SolverKind {
             Self::SkylineLdlt => "skyline_ldlt",
             Self::PcgJacobi => "pcg_jacobi",
             Self::PcgSsor => "pcg_ssor",
+            Self::Auto => "auto",
+            Self::SparsePcg => "sparse_pcg",
         }
+    }
+
+    pub fn is_sparse(self) -> bool {
+        matches!(self, Self::PcgJacobi | Self::PcgSsor | Self::SparsePcg)
     }
 }
 
@@ -79,7 +91,7 @@ impl Skyline {
         }
         if cursor > SKYLINE_ENTRY_LIMIT {
             return Err(SimError::new(format!(
-                "skyline envelope has {cursor} entries, limit is {SKYLINE_ENTRY_LIMIT}; use solver pcg_ssor"
+                "skyline envelope has {cursor} entries, limit is {SKYLINE_ENTRY_LIMIT}; use solver pcg_ssor, sparse_pcg, or auto"
             )));
         }
         let mut a = vec![0.0; cursor];
@@ -253,18 +265,88 @@ pub fn solve_lower_cancellable(
         return Ok(Vec::new());
     }
     match kind {
-        SolverKind::SkylineLdlt => {
-            let mut sky = Skyline::from_lower(n, lower)?;
-            let d = sky.factor_ldlt(cancel)?;
-            cancel.check()?;
-            Ok(sky.solve(&d, rhs))
+        SolverKind::SkylineLdlt => solve_skyline(n, lower, rhs, cancel),
+        SolverKind::PcgJacobi => pcg(&Csr::from_lower(n, lower), rhs, Prec::Jacobi, cancel),
+        SolverKind::PcgSsor => pcg(&Csr::from_lower(n, lower), rhs, Prec::Ssor, cancel),
+        SolverKind::SparsePcg => sparse_pcg(n, lower, rhs, cancel),
+        SolverKind::Auto => {
+            if skyline_entry_count(n, lower) > SKYLINE_ENTRY_LIMIT {
+                sparse_pcg(n, lower, rhs, cancel)
+            } else {
+                solve_skyline(n, lower, rhs, cancel)
+            }
         }
-        SolverKind::PcgJacobi => pcg(&Csr::from_lower(n, lower), rhs, false, cancel),
-        SolverKind::PcgSsor => pcg(&Csr::from_lower(n, lower), rhs, true, cancel),
     }
 }
 
-fn pcg(a: &Csr, b: &[f64], ssor: bool, cancel: &CancelToken) -> SimResult<Vec<f64>> {
+fn solve_skyline(
+    n: usize,
+    lower: &[(u32, u32, f64)],
+    rhs: &[f64],
+    cancel: &CancelToken,
+) -> SimResult<Vec<f64>> {
+    let mut sky = Skyline::from_lower(n, lower)?;
+    let d = sky.factor_ldlt(cancel)?;
+    cancel.check()?;
+    Ok(sky.solve(&d, rhs))
+}
+
+/// Stored skyline entries of the lower envelope, including the diagonal.
+pub fn skyline_entry_count(n: usize, lower: &[(u32, u32, f64)]) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    let mut left = vec![usize::MAX; n];
+    for &(i, j, _) in lower {
+        let (i, j) = (i as usize, j as usize);
+        if i < n && j < n {
+            let (row, col) = if i >= j { (i, j) } else { (j, i) };
+            left[row] = left[row].min(col);
+        }
+    }
+    let mut cursor = 0usize;
+    for i in 0..n {
+        let l = if left[i] == usize::MAX { i } else { left[i] };
+        cursor += i - l + 1;
+    }
+    cursor
+}
+
+/// Resolve `auto` to the solver that will actually run.
+pub fn resolve_solver(n: usize, lower: &[(u32, u32, f64)], kind: SolverKind) -> SolverKind {
+    match kind {
+        SolverKind::Auto => {
+            if skyline_entry_count(n, lower) > SKYLINE_ENTRY_LIMIT {
+                SolverKind::SparsePcg
+            } else {
+                SolverKind::SkylineLdlt
+            }
+        }
+        other => other,
+    }
+}
+
+fn sparse_pcg(
+    n: usize,
+    lower: &[(u32, u32, f64)],
+    rhs: &[f64],
+    cancel: &CancelToken,
+) -> SimResult<Vec<f64>> {
+    let csr = Csr::from_lower(n, lower);
+    match Ic0::factor(&csr, cancel) {
+        Ok(ic) => pcg(&csr, rhs, Prec::Ic0(ic), cancel),
+        Err(_) => pcg(&csr, rhs, Prec::BlockJacobi, cancel),
+    }
+}
+
+enum Prec {
+    Jacobi,
+    Ssor,
+    BlockJacobi,
+    Ic0(Ic0),
+}
+
+fn pcg(a: &Csr, b: &[f64], prec: Prec, cancel: &CancelToken) -> SimResult<Vec<f64>> {
     let n = a.n;
     for (i, &d) in a.diag.iter().enumerate() {
         if !(d.is_finite() && d > 0.0) {
@@ -276,15 +358,17 @@ fn pcg(a: &Csr, b: &[f64], ssor: bool, cancel: &CancelToken) -> SimResult<Vec<f6
     let mut x = vec![0.0; n];
     let mut r = b.to_vec();
     let mut z = vec![0.0; n];
-    precondition(a, &r, &mut z, ssor);
+    apply_prec(a, &prec, &r, &mut z);
     let mut p = z.clone();
     let mut rho = dot(&r, &z);
     let bnorm = dot(b, b).sqrt().max(1e-30);
     let mut ap = vec![0.0; n];
     let max_iter = (20 * n).max(200);
     let tol = 1e-10;
-    for _ in 0..max_iter {
-        cancel.check()?;
+    for iter in 0..max_iter {
+        if iter % 8 == 0 {
+            cancel.check()?;
+        }
         if dot(&r, &r).sqrt() <= tol * bnorm {
             return Ok(x);
         }
@@ -298,7 +382,7 @@ fn pcg(a: &Csr, b: &[f64], ssor: bool, cancel: &CancelToken) -> SimResult<Vec<f6
             x[i] += alpha * p[i];
             r[i] -= alpha * ap[i];
         }
-        precondition(a, &r, &mut z, ssor);
+        apply_prec(a, &prec, &r, &mut z);
         let rho_new = dot(&r, &z);
         if rho.abs() < 1e-30 {
             return Err(SimError::new("PCG breakdown"));
@@ -319,13 +403,20 @@ fn pcg(a: &Csr, b: &[f64], ssor: bool, cancel: &CancelToken) -> SimResult<Vec<f6
     }
 }
 
-fn precondition(a: &Csr, r: &[f64], z: &mut [f64], ssor: bool) {
-    if !ssor {
-        for i in 0..a.n {
-            z[i] = r[i] / a.diag[i];
+fn apply_prec(a: &Csr, prec: &Prec, r: &[f64], z: &mut [f64]) {
+    match prec {
+        Prec::Jacobi => {
+            for i in 0..a.n {
+                z[i] = r[i] / a.diag[i];
+            }
         }
-        return;
+        Prec::Ssor => ssor_prec(a, r, z),
+        Prec::BlockJacobi => block_jacobi_prec(a, r, z),
+        Prec::Ic0(ic) => ic.apply(r, z),
     }
+}
+
+fn ssor_prec(a: &Csr, r: &[f64], z: &mut [f64]) {
     let omega = SSOR_OMEGA;
     let scale = omega * (2.0 - omega);
     let mut y = vec![0.0; a.n];
@@ -348,6 +439,203 @@ fn precondition(a: &Csr, r: &[f64], z: &mut [f64], ssor: bool) {
             }
         }
         z[i] = y[i] - omega * sum / a.diag[i];
+    }
+}
+
+/// Invert each contiguous 3-DOF nodal block of the free system. When a node
+/// has fewer than three free equations the leftover 1×1 or 2×2 block is used.
+fn block_jacobi_prec(a: &Csr, r: &[f64], z: &mut [f64]) {
+    let n = a.n;
+    let mut i = 0usize;
+    while i < n {
+        let node = i / 3;
+        let mut m = 1usize;
+        while i + m < n && (i + m) / 3 == node && m < 3 {
+            m += 1;
+        }
+        invert_block(a, i, m, r, z);
+        i += m;
+    }
+}
+
+fn invert_block(a: &Csr, i0: usize, m: usize, r: &[f64], z: &mut [f64]) {
+    let mut k = [[0.0; 3]; 3];
+    for p in 0..m {
+        for q in 0..m {
+            k[p][q] = csr_get(a, i0 + p, i0 + q);
+        }
+    }
+    match m {
+        1 => {
+            let d = k[0][0];
+            z[i0] = if d.abs() > 0.0 { r[i0] / d } else { r[i0] };
+        }
+        2 => {
+            let det = k[0][0] * k[1][1] - k[0][1] * k[1][0];
+            if det.abs() < 1e-30 {
+                z[i0] = r[i0] / a.diag[i0];
+                z[i0 + 1] = r[i0 + 1] / a.diag[i0 + 1];
+            } else {
+                z[i0] = (k[1][1] * r[i0] - k[0][1] * r[i0 + 1]) / det;
+                z[i0 + 1] = (-k[1][0] * r[i0] + k[0][0] * r[i0 + 1]) / det;
+            }
+        }
+        _ => {
+            if let Some(inv) = invert3(k) {
+                for p in 0..3 {
+                    z[i0 + p] = inv[p][0] * r[i0] + inv[p][1] * r[i0 + 1] + inv[p][2] * r[i0 + 2];
+                }
+            } else {
+                for p in 0..3 {
+                    z[i0 + p] = r[i0 + p] / a.diag[i0 + p];
+                }
+            }
+        }
+    }
+}
+
+fn csr_get(a: &Csr, i: usize, j: usize) -> f64 {
+    let target = j as u32;
+    for k in a.rp[i]..a.rp[i + 1] {
+        if a.ci[k] == target {
+            return a.v[k];
+        }
+        if a.ci[k] > target {
+            break;
+        }
+    }
+    0.0
+}
+
+fn invert3(a: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if !(det.is_finite() && det.abs() > 1e-30) {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let mut inv = [[0.0; 3]; 3];
+    inv[0][0] = (a[1][1] * a[2][2] - a[1][2] * a[2][1]) * inv_det;
+    inv[0][1] = (a[0][2] * a[2][1] - a[0][1] * a[2][2]) * inv_det;
+    inv[0][2] = (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * inv_det;
+    inv[1][0] = (a[1][2] * a[2][0] - a[1][0] * a[2][2]) * inv_det;
+    inv[1][1] = (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * inv_det;
+    inv[1][2] = (a[0][2] * a[1][0] - a[0][0] * a[1][2]) * inv_det;
+    inv[2][0] = (a[1][0] * a[2][1] - a[1][1] * a[2][0]) * inv_det;
+    inv[2][1] = (a[0][1] * a[2][0] - a[0][0] * a[2][1]) * inv_det;
+    inv[2][2] = (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * inv_det;
+    Some(inv)
+}
+
+/// Incomplete Cholesky IC(0) with the same sparsity as the lower triangle.
+struct Ic0 {
+    n: usize,
+    rp: Vec<usize>,
+    ci: Vec<u32>,
+    l: Vec<f64>,
+    diag: Vec<f64>,
+}
+
+impl Ic0 {
+    fn factor(a: &Csr, cancel: &CancelToken) -> SimResult<Self> {
+        let n = a.n;
+        let mut rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
+        for i in 0..n {
+            for k in a.rp[i]..a.rp[i + 1] {
+                let j = a.ci[k] as usize;
+                if j <= i {
+                    rows[i].push((j as u32, a.v[k]));
+                }
+            }
+        }
+        let mut rp = Vec::with_capacity(n + 1);
+        let mut ci = Vec::new();
+        let mut vals = Vec::new();
+        rp.push(0);
+        for row in &rows {
+            for &(c, v) in row {
+                ci.push(c);
+                vals.push(v);
+            }
+            rp.push(ci.len());
+        }
+        let mut diag = vec![0.0; n];
+        for i in 0..n {
+            if i % 32 == 0 {
+                cancel.check()?;
+            }
+            for idx in rp[i]..rp[i + 1] {
+                let j = ci[idx] as usize;
+                let mut sum = vals[idx];
+                let mut p = rp[i];
+                let mut q = rp[j];
+                while p < rp[i + 1] && q < rp[j + 1] {
+                    let cp = ci[p] as usize;
+                    let cq = ci[q] as usize;
+                    if cp >= j || cq >= j {
+                        break;
+                    }
+                    if cp == cq {
+                        sum -= vals[p] * vals[q];
+                        p += 1;
+                        q += 1;
+                    } else if cp < cq {
+                        p += 1;
+                    } else {
+                        q += 1;
+                    }
+                }
+                if i == j {
+                    if !(sum.is_finite() && sum > 0.0) {
+                        return Err(SimError::new("IC(0) pivot is not positive"));
+                    }
+                    let d = sum.sqrt();
+                    vals[idx] = d;
+                    diag[i] = d;
+                } else {
+                    if !(diag[j].is_finite() && diag[j] > 0.0) {
+                        return Err(SimError::new("IC(0) pivot is not positive"));
+                    }
+                    vals[idx] = sum / diag[j];
+                }
+            }
+        }
+        Ok(Self {
+            n,
+            rp,
+            ci,
+            l: vals,
+            diag,
+        })
+    }
+
+    fn apply(&self, r: &[f64], z: &mut [f64]) {
+        let n = self.n;
+        let mut y = vec![0.0; n];
+        for i in 0..n {
+            let mut sum = r[i];
+            for k in self.rp[i]..self.rp[i + 1] {
+                let j = self.ci[k] as usize;
+                if j < i {
+                    sum -= self.l[k] * y[j];
+                }
+            }
+            y[i] = sum / self.diag[i];
+        }
+        for i in (0..n).rev() {
+            z[i] = y[i];
+        }
+        for i in (0..n).rev() {
+            let zi = z[i] / self.diag[i];
+            z[i] = zi;
+            for k in self.rp[i]..self.rp[i + 1] {
+                let j = self.ci[k] as usize;
+                if j < i {
+                    z[j] -= self.l[k] * zi;
+                }
+            }
+        }
     }
 }
 
@@ -530,6 +818,8 @@ mod tests {
             SolverKind::SkylineLdlt,
             SolverKind::PcgJacobi,
             SolverKind::PcgSsor,
+            SolverKind::SparsePcg,
+            SolverKind::Auto,
         ] {
             let x = solve_lower(5, &lower, &b, kind).unwrap();
             for i in 0..5 {
@@ -597,7 +887,7 @@ mod tests {
     #[test]
     fn pcg_cancels_during_iteration() {
         let (lower, b) = wide_system(48);
-        for kind in [SolverKind::PcgJacobi, SolverKind::PcgSsor] {
+        for kind in [SolverKind::PcgJacobi, SolverKind::PcgSsor, SolverKind::SparsePcg] {
             let open = solve_lower_cancellable(48, &lower, &b, kind, CancelToken::never()).unwrap();
             assert_eq!(open.len(), 48);
             // Entry check succeeds; the first PCG iteration check trips.

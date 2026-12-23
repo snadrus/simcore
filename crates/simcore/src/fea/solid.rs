@@ -13,10 +13,18 @@ use crate::error::{SimError, SimResult};
 use crate::kinematics::{add3, cross, dot3, scale3, sub3};
 use crate::units::{self, nzero};
 
-use super::linalg::{self, SolverKind};
+use super::fixtures::{
+    identity_frame, transform_disp_to_world, transform_forces_to_local, transform_stiffness_to_local,
+};
+use super::linalg::{self, resolve_solver, SolverKind};
 use super::mesh::{
     add_traction_t3, add_traction_t6, boundary_t10, box_beam_mesh, element_centroid4,
     lame_quarter_mesh, promote_t10, radius_xy, tri_area,
+};
+use super::results::{
+    bbox_diagonal, diagnose_rigid_modes, element_volume, linear_validity, nodal_principal_from_result,
+    nodal_vm_from_result, percentile_nearest_rank, summarize, voigt_to_result, LinearValidity,
+    RigidModeReport, StressSummary,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,6 +55,8 @@ pub struct FeaProblem {
     /// World-frame 6×6 stiffness per element, T4 then T10. `None` keeps the
     /// 0.3.0 isotropic Lamé matrix from `youngs_modulus_mpa` and `poissons_ratio`.
     pub element_d: Option<Vec<[[f64; 6]; 6]>>,
+    /// Per-node rotation, columns = local axes in world. Empty keeps world DOFs.
+    pub nodal_rotation: Vec<[[f64; 3]; 3]>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +77,16 @@ pub struct FeaSolution {
     pub relative_residual: f64,
     pub solver: SolverKind,
     pub n_equations: usize,
+    /// Volume-weighted nodal stress `[sxx, syy, szz, syz, sxz, sxy]` in MPa.
+    pub nodal_stress_mpa: Vec<[f64; 6]>,
+    pub nodal_stress_summary: StressSummary,
+    pub vm_mpa: f64,
+    pub vm_p99_mpa: f64,
+    pub sigma_1_mpa: StressSummary,
+    pub sigma_2_mpa: StressSummary,
+    pub sigma_3_mpa: StressSummary,
+    pub max_engineering_strain: f64,
+    pub linear_validity: LinearValidity,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -173,7 +193,19 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
             &mut trips,
         )?;
     }
-    let lower_global = linalg::symmetrize_lower(&trips);
+    let lower_world = linalg::symmetrize_lower(&trips);
+    let frames = nodal_frames(problem)?;
+    if let Some(report) = diagnose_rigid_modes(
+        &problem.nodes_mm,
+        &problem.t4,
+        &problem.t10,
+        &problem.constraints,
+        &frames,
+    ) {
+        return Err(SimError::new(report.message));
+    }
+    let lower_global = transform_stiffness_to_local(nnodes, &lower_world, &frames);
+    let forces_local = transform_forces_to_local(&problem.forces_n, &frames);
 
     let mut free_of: Vec<Option<usize>> = vec![None; ndof];
     let mut free_dofs = Vec::new();
@@ -189,7 +221,7 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
         for axis in 0..3 {
             let dof = node * 3 + axis;
             if let Some(eq) = free_of[dof] {
-                rhs[eq] += problem.forces_n[node][axis];
+                rhs[eq] += forces_local[node][axis];
             }
         }
     }
@@ -211,9 +243,21 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
         }
     }
     let reduced = linalg::coalesce_lower(reduced);
+    let solver_used = resolve_solver(nf, &reduced, problem.solver);
 
     let x_free = if nf == 0 {
         Vec::new()
+    } else if solver_used.is_sparse() {
+        match linalg::solve_lower_cancellable(nf, &reduced, &rhs, solver_used, cancel) {
+            Ok(x) => x,
+            Err(err) if !err.canceled => {
+                return Err(SimError::new(format!(
+                    "under_constrained: solver reported a singular or unconstrained system ({})",
+                    err.message
+                )));
+            }
+            Err(err) => return Err(err),
+        }
     } else {
         let mut adj = vec![Vec::new(); nf];
         for &(i, j, v) in &reduced {
@@ -246,8 +290,22 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
         for old in 0..nf {
             perm_rhs[inv[old]] = rhs[old];
         }
-        let x_new =
-            linalg::solve_lower_cancellable(nf, &perm_lower, &perm_rhs, problem.solver, cancel)?;
+        let x_new = match linalg::solve_lower_cancellable(
+            nf,
+            &perm_lower,
+            &perm_rhs,
+            solver_used,
+            cancel,
+        ) {
+            Ok(x) => x,
+            Err(err) if !err.canceled => {
+                return Err(SimError::new(format!(
+                    "under_constrained: solver reported a singular or unconstrained system ({})",
+                    err.message
+                )));
+            }
+            Err(err) => return Err(err),
+        };
         let mut x_old = vec![0.0; nf];
         for (new, &old) in order.iter().enumerate() {
             x_old[old] = x_new[new];
@@ -260,8 +318,7 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
         linalg::matvec_residual(nf, &reduced, &x_free, &rhs)
     };
 
-    let mut u = vec![[0.0; 3]; nnodes];
-    let mut u_flat = vec![0.0; ndof];
+    let mut u_local = vec![[0.0; 3]; nnodes];
     for node in 0..nnodes {
         for axis in 0..3 {
             let dof = node * 3 + axis;
@@ -270,14 +327,19 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
             } else {
                 x_free[free_of[dof].unwrap()]
             };
-            let value = nzero(value);
-            u[node][axis] = value;
-            u_flat[dof] = value;
+            u_local[node][axis] = nzero(value);
+        }
+    }
+    let u = transform_disp_to_world(&u_local, &frames);
+    let mut u_flat = vec![0.0; ndof];
+    for node in 0..nnodes {
+        for axis in 0..3 {
+            u_flat[node * 3 + axis] = u[node][axis];
         }
     }
 
     let mut ku = vec![0.0; ndof];
-    for &(i, j, v) in &lower_global {
+    for &(i, j, v) in &lower_world {
         ku[i as usize] += v * u_flat[j as usize];
         if i != j {
             ku[j as usize] += v * u_flat[i as usize];
@@ -365,6 +427,30 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
         None
     };
 
+    let (nodal_stress_result, max_strain) = volume_weighted_nodal_stress(problem, &u, &dmat, cancel)?;
+    let mut nodal_vm_w = Vec::with_capacity(nnodes);
+    let mut s1 = Vec::with_capacity(nnodes);
+    let mut s2 = Vec::with_capacity(nnodes);
+    let mut s3 = Vec::with_capacity(nnodes);
+    let mut vm_values = Vec::with_capacity(nnodes);
+    for s in &nodal_stress_result {
+        let vm = nodal_vm_from_result(*s);
+        let p = nodal_principal_from_result(*s);
+        nodal_vm_w.push(vm);
+        vm_values.push(vm);
+        s1.push(p[0]);
+        s2.push(p[1]);
+        s3.push(p[2]);
+    }
+    let vm_mpa = vm_values.iter().copied().fold(0.0, f64::max);
+    let vm_p99_mpa = percentile_nearest_rank(&vm_values, 99.0);
+    let diag = bbox_diagonal(&problem.nodes_mm);
+    let validity = linear_validity(max_strain, max_displacement_mm, diag);
+    let stress_mags: Vec<f64> = nodal_stress_result
+        .iter()
+        .map(|s| (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt())
+        .collect();
+
     Ok(FeaSolution {
         displacements_mm: u,
         reactions_n: reactions,
@@ -379,9 +465,146 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
         max_principal_mpa: nzero(max_principal),
         min_principal_mpa: nzero(min_principal),
         relative_residual: nzero(relative_residual),
-        solver: problem.solver,
+        solver: solver_used,
         n_equations: nf,
+        nodal_stress_mpa: nodal_stress_result,
+        nodal_stress_summary: summarize(&stress_mags),
+        vm_mpa: nzero(vm_mpa),
+        vm_p99_mpa: nzero(vm_p99_mpa),
+        sigma_1_mpa: summarize(&s1),
+        sigma_2_mpa: summarize(&s2),
+        sigma_3_mpa: summarize(&s3),
+        max_engineering_strain: nzero(max_strain),
+        linear_validity: validity,
     })
+}
+
+fn nodal_frames(problem: &FeaProblem) -> SimResult<Vec<[[f64; 3]; 3]>> {
+    let n = problem.nodes_mm.len();
+    if problem.nodal_rotation.is_empty() {
+        return Ok(vec![identity_frame(); n]);
+    }
+    if problem.nodal_rotation.len() != n {
+        return Err(SimError::new(format!(
+            "nodal_rotation length {} != node count {n}",
+            problem.nodal_rotation.len()
+        )));
+    }
+    Ok(problem.nodal_rotation.clone())
+}
+
+fn volume_weighted_nodal_stress(
+    problem: &FeaProblem,
+    u: &[[f64; 3]],
+    isotropic: &[[f64; 6]; 6],
+    cancel: &CancelToken,
+) -> SimResult<(Vec<[f64; 6]>, f64)> {
+    let nnodes = problem.nodes_mm.len();
+    let mut sum = vec![[0.0; 6]; nnodes];
+    let mut weight = vec![0.0; nnodes];
+    let mut max_strain: f64 = 0.0;
+    for (i, tet) in problem.t4.iter().enumerate() {
+        if i % 16 == 0 {
+            cancel.check()?;
+        }
+        let d_el = element_dmat(problem, isotropic, i);
+        let vol = element_volume(&problem.nodes_mm, &problem.t4, &problem.t10, i);
+        for local in 0..4 {
+            let mut l = [0.0; 4];
+            l[local] = 1.0;
+            let s = t4_stress_at_l(&problem.nodes_mm, *tet, u, l, d_el)?;
+            let strain = strain_from_stress_iso(s, d_el);
+            max_strain = max_strain.max(max_abs_engineering_strain(&strain));
+            let node = tet[local] as usize;
+            let sr = voigt_to_result(s);
+            for k in 0..6 {
+                sum[node][k] += vol * sr[k];
+            }
+            weight[node] += vol;
+        }
+    }
+    for (i, tet) in problem.t10.iter().enumerate() {
+        if i % 8 == 0 {
+            cancel.check()?;
+        }
+        let d_el = element_dmat(problem, isotropic, problem.t4.len() + i);
+        let vol = element_volume(&problem.nodes_mm, &problem.t4, &problem.t10, problem.t4.len() + i);
+        for local in 0..10 {
+            let s = t10_stress_at_l(&problem.nodes_mm, *tet, u, t10_node_l(local), d_el)?;
+            let strain = strain_from_stress_iso(s, d_el);
+            max_strain = max_strain.max(max_abs_engineering_strain(&strain));
+            let node = tet[local] as usize;
+            let sr = voigt_to_result(s);
+            for k in 0..6 {
+                sum[node][k] += vol * sr[k];
+            }
+            weight[node] += vol;
+        }
+    }
+    let mut out = vec![[0.0; 6]; nnodes];
+    for node in 0..nnodes {
+        if weight[node] > 0.0 {
+            let inv = 1.0 / weight[node];
+            for k in 0..6 {
+                out[node][k] = nzero(sum[node][k] * inv);
+            }
+        }
+    }
+    Ok((out, max_strain))
+}
+
+fn strain_from_stress_iso(stress: [f64; 6], dmat: &[[f64; 6]; 6]) -> [f64; 6] {
+    // Invert D by solving D ε = σ with a dense 6×6 Gauss elimination.
+    let mut a = *dmat;
+    let mut b = stress;
+    for k in 0..6 {
+        let mut piv = k;
+        let mut best = a[k][k].abs();
+        for i in (k + 1)..6 {
+            if a[i][k].abs() > best {
+                best = a[i][k].abs();
+                piv = i;
+            }
+        }
+        a.swap(k, piv);
+        b.swap(k, piv);
+        let diag = a[k][k];
+        if diag.abs() < 1e-30 {
+            return [0.0; 6];
+        }
+        for i in (k + 1)..6 {
+            let f = a[i][k] / diag;
+            for j in k..6 {
+                a[i][j] -= f * a[k][j];
+            }
+            b[i] -= f * b[k];
+        }
+    }
+    let mut eps = [0.0; 6];
+    for i in (0..6).rev() {
+        let mut s = b[i];
+        for j in (i + 1)..6 {
+            s -= a[i][j] * eps[j];
+        }
+        eps[i] = s / a[i][i];
+    }
+    eps
+}
+
+fn max_abs_engineering_strain(strain: &[f64; 6]) -> f64 {
+    strain.iter().map(|v| v.abs()).fold(0.0, f64::max)
+}
+
+/// Public wrapper so studies can attach a structured under-constrained report.
+pub fn rigid_mode_report(problem: &FeaProblem) -> SimResult<Option<RigidModeReport>> {
+    let frames = nodal_frames(problem)?;
+    Ok(diagnose_rigid_modes(
+        &problem.nodes_mm,
+        &problem.t4,
+        &problem.t10,
+        &problem.constraints,
+        &frames,
+    ))
 }
 
 pub fn stress_at_point(
@@ -597,6 +820,7 @@ pub fn cantilever_rect_problem(
         forces_n: forces,
         solver,
         element_d: None,
+        nodal_rotation: Vec::new(),
     })
 }
 
@@ -671,6 +895,7 @@ pub fn lame_quarter_problem(
         forces_n: forces,
         solver,
         element_d: None,
+        nodal_rotation: Vec::new(),
     })
 }
 
@@ -714,22 +939,7 @@ fn inner_traction(nodes: &[[f64; 3]], face: [u32; 3], pressure: f64) -> SimResul
 }
 
 fn boundary_t4(tets: &[[u32; 4]]) -> Vec<[u32; 3]> {
-    let mut map = std::collections::BTreeMap::<[u32; 3], (i32, [u32; 3])>::new();
-    for tet in tets {
-        for local in [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]] {
-            let face = [tet[local[0]], tet[local[1]], tet[local[2]]];
-            let mut key = face;
-            key.sort_unstable();
-            if let Some(entry) = map.get_mut(&key) {
-                entry.0 += 1;
-            } else {
-                map.insert(key, (1, face));
-            }
-        }
-    }
-    map.into_iter()
-        .filter_map(|(_, (count, face))| if count == 1 { Some(face) } else { None })
-        .collect()
+    super::mesh::boundary_t4(tets)
 }
 
 fn face_at_x(nodes: &[[f64; 3]], corners: &[u32], x: f64) -> bool {
@@ -1183,6 +1393,7 @@ mod tests {
             constraints,
             solver: SolverKind::SkylineLdlt,
             element_d: None,
+            nodal_rotation: Vec::new(),
         };
         let solved = solve_fea(&problem).unwrap();
         assert!(

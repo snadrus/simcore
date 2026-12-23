@@ -17,7 +17,7 @@ fails the build on a dependency that is only available under GPL, LGPL, AGPL,
 SSPL, or EUPL.
 
 Units are millimetres, newtons, and megapascals everywhere, including the C
-ABI and the JSON documents. Version `0.4.0` is a kernel with a locked oracle
+ABI and the JSON documents. Version `0.5.0` is a kernel with a locked oracle
 suite, not a mesher and not a nonlinear production solver. The
 [comparison](#how-this-compares) section states that boundary in the open.
 
@@ -280,15 +280,44 @@ Voigt strain is `[εxx, εyy, εzz, γxy, γyz, γzx]`.
 
 | `solver` | method |
 | --- | --- |
-| `skyline_ldlt` | default. Pure-Rust skyline LDLᵀ after deterministic reverse Cuthill–McKee |
+| `skyline_ldlt` / `skyline` | default. Pure-Rust skyline LDLᵀ after deterministic reverse Cuthill–McKee |
 | `pcg_jacobi` | Jacobi-preconditioned conjugate gradient |
 | `pcg_ssor` | SSOR conjugate gradient, ω = 1 (symmetric Gauss–Seidel) |
+| `sparse_pcg` | CSR conjugate gradient with IC(0), falling back to block-Jacobi 3×3 |
+| `auto` | skyline LDLᵀ when the envelope fits in 8,000,000 entries, otherwise `sparse_pcg` |
 
-The skyline envelope is capped at 8,000,000 stored entries. Past that the
-solve returns an error that names `pcg_ssor` instead of switching solver on
-its own. Outputs are nodal displacements (mm), centroid and nodal von Mises
-(MPa), principal stresses, and `min_safety_factor` (null when the peak von
-Mises is ~0). There is no `faer` dependency.
+The skyline envelope is capped at 8,000,000 stored entries. `skyline_ldlt`
+still returns an error past that cap. `auto` switches to the sparse solver.
+`sparse_pcg` is bit-deterministic, polls `CancelToken` every eight PCG
+iterations, and is the path used for 40,000+ DOF T10 meshes. Outputs keep the
+0.4.0 fields and add volume-weighted nodal stress
+`[sxx, syy, szz, syz, sxz, sxy]`, `vm_mpa`, `vm_p99_mpa`, principal-stress
+summaries, print-frame `sigma_zz_prime_mpa`, `fs_vm`, `fs_layer`, and
+`tsai_hill_index` with `tsai_hill_fs = 1 / sqrt(max_index)`. There is no
+`faer` dependency.
+
+Mesh studies accept structured `fixtures` and `loads` beside the 0.3.0
+node-level `constraints` and `forces_n`:
+
+- `fixed` clamps `(ux, uy, uz) = 0` on nodes or boundary faces.
+- `slider` enforces `u · n = 0` by an exact local-frame rotation. Penalty
+  springs are not used, so an oblique plane works in skyline LDLᵀ and sparse
+  PCG.
+- `cylindrical_pin` constrains radial `u_r = 0` and, by default, axial
+  `u_a = 0` about `origin` and unit `axis`, leaving tangential rotation free.
+- `pressure` integrates consistent T3/T6 traction. Positive MPa is into-face
+  compression; negative is suction. T6 uniform pressure puts the force on
+  mid-edge nodes.
+- `face_force` distributes a total newton vector uniformly by area.
+- `gravity` integrates `F = rho_eff * V * a` with `a` in mm/s², including
+  shell/core `phi`.
+- `face_torque` applies the linear tangential traction whose net moment
+  equals the requested N·mm.
+
+`linear_validity_warning` is true when max engineering strain exceeds 2% or
+max displacement exceeds 5% of the mesh bounding-box diagonal. An
+under-constrained body returns status `under_constrained` and a diagnostic
+that names the free rigid modes instead of a NaN solve.
 
 `cnc_cutting` is `turning` or `milling`. Optional `stickout_mm` deflects a
 circular shank with the Cowper model. Turning loads the shank with `Fc`.
@@ -427,7 +456,7 @@ include(FetchContent)
 FetchContent_Declare(
     simcore
     GIT_REPOSITORY https://github.com/snadrus/simcore.git
-    GIT_TAG v0.4.0
+    GIT_TAG v0.5.0
 )
 FetchContent_MakeAvailable(simcore)
 target_link_libraries(solidexpress PRIVATE simcore::ffi)
@@ -656,11 +685,11 @@ against.
 | Bit-reproducible results | Same binary, same process: FEA displacements, clearance, joint JSON, study JSON, and Kienzle repeat to the bit. A different platform `libm` is outside that claim. | Not a published bit contract. | Mesh generators. Reproducibility is algorithmic, not a bit contract published for a solver. | Jolt can run lockstep-deterministic. Rapier documents cross-platform determinism work. Both integrate impulses, not a stiffness matrix. | A direct factorization can be reproducible if the ordering is frozen. AMG and SIMD reductions generally are not bit-identical. | Unpublished. Treat a vendor number as that vendor's. |
 | One core for C++20, Go, and browser WASM | C ABI static library, JSON-RPC CLI, `wasm-bindgen`. | Native solver and input decks. | Native mesher APIs. | Jolt is C++. Rapier is Rust and ships WASM. Neither speaks this study schema. | Header-only C++. Every binding is yours. | Desktop applications and vendor APIs. |
 | Built-in FDM and CNC materials | 13 cards, including PA-CF. Polymers carry Z/XY ratios and canonical `print_anisotropy` fields. Metals carry Kienzle `kc1.1`, `mc`, and nominal Altintas coefficients. Nominal defaults, not allowables. | General materials through the input deck. No FDM anisotropy or Kienzle library in the solver. | None. They mesh geometry. | Density and friction. No yield strength and no specific cutting force. | None. | Large commercial libraries. VERICUT models stock removal rather than publishing a forkable Kienzle card. |
-| What it computes | 7 rigid joints with limits reported separately from clash. Triangle BVH clearance. Contact bisection to 0.01° and 0.001 mm. Beam, Lamé, Kienzle, and Altintas closed forms. Static linear T4/T10 with skyline LDLᵀ or Jacobi/SSOR PCG. | Static and dynamic FEA, frequency, buckling, heat, geometric and material nonlinearity, contact. Decades of production use. | Unstructured meshes, including tetrahedra. That is the gap this repository leaves open on purpose. | Real-time rigid bodies for games and robotics. | Dense and sparse linear algebra. AMGCL is the solver class for systems past a skyline envelope. | Nonlinear and thermal FEA, certified workflows, and, for VERICUT, swept stock removal plus machine simulation. |
+| What it computes | 7 rigid joints with limits reported separately from clash. Triangle BVH clearance. Contact bisection to 0.01° and 0.001 mm. Beam, Lamé, Kienzle, and Altintas closed forms. Static linear T4/T10 with skyline LDLᵀ, Jacobi/SSOR PCG, or sparse IC(0) PCG, plus structured fixtures, consistent loads, and print-frame failure indices. | Static and dynamic FEA, frequency, buckling, heat, geometric and material nonlinearity, contact. Decades of production use. | Unstructured meshes, including tetrahedra. That is the gap this repository leaves open on purpose. | Real-time rigid bodies for games and robotics. | Dense and sparse linear algebra. AMGCL is the solver class for systems past a skyline envelope. | Nonlinear and thermal FEA, certified workflows, and, for VERICUT, swept stock removal plus machine simulation. |
 
 ### Current boundary
 
-This is the honest scope of `0.4.0`. Items here are the roadmap, not silent
+This is the honest scope of `0.5.0`. Items here are the roadmap, not silent
 features.
 
 - Callers bring a tetrahedral mesh, or use the two structured generators
@@ -675,7 +704,8 @@ features.
   force, shank deflection, and holder/fixture clearance.
 - T10 elements are straight-sided. Quadrature is the 4-point degree-2 rule.
 - The skyline solver stops at 8,000,000 stored entries and returns an error
-  naming `pcg_ssor`. PCG is Jacobi or SSOR with ω = 1, in a fixed index order.
+  naming `pcg_ssor`, `sparse_pcg`, or `auto`. Sparse PCG is IC(0) or
+  block-Jacobi 3×3, in a fixed index order.
   It is not algebraic multigrid, and it is not a substitute for AMGCL on a
   large model.
 - Assembly is single-threaded, on purpose: the reduction order is part of the

@@ -20,7 +20,7 @@
       ]
     },
     "build_direction": { "enum": ["xy", "z"] },
-    "solver": { "enum": ["skyline_ldlt", "pcg_jacobi", "pcg_ssor"] },
+    "solver": { "enum": ["skyline_ldlt", "skyline", "pcg_jacobi", "pcg_ssor", "auto", "sparse_pcg"] },
     "materials": { "type": "array", "items": { "$ref": "material.schema.json" } },
     "print_setup": {
       "type": "object",
@@ -90,6 +90,8 @@
         }
       }
     },
+    "fixtures": { "$ref": "#/$defs/fixtures" },
+    "loads": { "$ref": "#/$defs/loads" },
     "samples": {
       "type": "array",
       "items": {
@@ -147,6 +149,8 @@
             "t10": { "type": "array" },
             "constraints": { "type": "array" },
             "forces_n": { "type": "array" },
+            "fixtures": { "$ref": "#/$defs/fixtures" },
+            "loads": { "$ref": "#/$defs/loads" },
             "element_infill": {
               "type": "array",
               "items": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
@@ -181,6 +185,103 @@
           }
         }
       ]
+    }
+  },
+  "$defs": {
+    "face": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 6,
+      "items": { "type": "integer", "minimum": 0 }
+    },
+    "fixtures": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+              "kind": { "const": "fixed" },
+              "nodes": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+              "faces": { "type": "array", "items": { "$ref": "#/$defs/face" } }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "normal"],
+            "properties": {
+              "kind": { "const": "slider" },
+              "nodes": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+              "faces": { "type": "array", "items": { "$ref": "#/$defs/face" } },
+              "normal": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "origin", "axis"],
+            "properties": {
+              "kind": { "const": "cylindrical_pin" },
+              "nodes": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+              "faces": { "type": "array", "items": { "$ref": "#/$defs/face" } },
+              "origin": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+              "axis": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+              "axial": { "type": "boolean", "default": true }
+            }
+          }
+        ]
+      }
+    },
+    "loads": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "faces", "pressure_mpa"],
+            "properties": {
+              "kind": { "const": "pressure" },
+              "faces": { "type": "array", "items": { "$ref": "#/$defs/face" } },
+              "pressure_mpa": { "type": "number" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "faces", "force_n"],
+            "properties": {
+              "kind": { "const": "face_force" },
+              "faces": { "type": "array", "items": { "$ref": "#/$defs/face" } },
+              "force_n": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "acceleration_mm_s2"],
+            "properties": {
+              "kind": { "const": "gravity" },
+              "acceleration_mm_s2": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "faces", "origin", "axis", "torque_n_mm"],
+            "properties": {
+              "kind": { "const": "face_torque" },
+              "faces": { "type": "array", "items": { "$ref": "#/$defs/face" } },
+              "origin": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+              "axis": { "type": "array", "minItems": 3, "maxItems": 3, "items": { "type": "number" } },
+              "torque_n_mm": { "type": "number" }
+            }
+          }
+        ]
+      }
     }
   }
 }

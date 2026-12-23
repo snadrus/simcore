@@ -48,7 +48,7 @@ int main() {
     SimcoreBuf version{};
     expect(simcore_version(&version) == SIMCORE_OK, "version status");
     const std::string version_text = take(&version);
-    expect(version_text.find("0.4.0") != std::string::npos, "version text");
+    expect(version_text.find("0.5.0") != std::string::npos, "version text");
 
     double deflection = 0.0;
     double bending = 0.0;
@@ -302,6 +302,28 @@ int main() {
     const std::string bad_json = take(&bad_body);
     expect(bad_json.find("\"status\":\"error\"") != std::string::npos, "reflection rot is an error");
     expect(bad_json.find("det") != std::string::npos, "reflection error names det(R)");
+
+    const char *v050 =
+        R"({"schema_version":"1.0.0","study_type":"static_structural","material_id":"steel_1018","solver":"auto","model":{"kind":"mesh","nodes_mm":[[0,0,0],[10,0,0],[0,10,0],[0,0,10]],"t4":[[0,1,2,3]],"constraints":[],"forces_n":[[0,0,0],[0,0,0],[0,0,0],[0,0,0]],"fixtures":[{"kind":"fixed","nodes":[0,1,2]}],"loads":[{"kind":"gravity","acceleration_mm_s2":[0,0,-9810]}]}})";
+    SimcoreBuf v050_body{};
+    expect(simcore_run_json(v050, &v050_body) == SIMCORE_OK, "v0.5 fixture/load status");
+    const std::string v050_json = take(&v050_body);
+    expect(v050_json.find("\"status\":\"ok\"") != std::string::npos, "v0.5 fixture/load ok");
+    expect(v050_json.find("\"vm_p99_mpa\":") != std::string::npos, "v0.5 vm_p99_mpa");
+    expect(v050_json.find("\"tsai_hill_index\":") != std::string::npos, "v0.5 tsai_hill_index");
+    expect(v050_json.find("\"fs_vm\":") != std::string::npos, "v0.5 fs_vm");
+    SimcoreBuf v050_repeat{};
+    expect(simcore_run_json(v050, &v050_repeat) == SIMCORE_OK, "v0.5 repeat status");
+    expect(take(&v050_repeat) == v050_json, "v0.5 study is bit-deterministic");
+
+    const char *under =
+        R"({"schema_version":"1.0.0","study_type":"static_structural","material_id":"steel_1018","model":{"kind":"mesh","nodes_mm":[[0,0,0],[10,0,0],[0,10,0],[0,0,10]],"t4":[[0,1,2,3]],"constraints":[],"forces_n":[[0,0,0],[1,0,0],[0,0,0],[0,0,0]]}})";
+    SimcoreBuf under_body{};
+    expect(simcore_run_json(under, &under_body) == SIMCORE_OK, "under-constrained returns a body");
+    const std::string under_json = take(&under_body);
+    expect(under_json.find("\"status\":\"under_constrained\"") != std::string::npos,
+           "under-constrained status");
+    expect(under_json.find("under_constrained") != std::string::npos, "under-constrained diagnostic");
 
     if (failures != 0) {
         std::cerr << failures << " cpp_smoke checks failed\n";
