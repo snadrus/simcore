@@ -48,7 +48,10 @@
         "hdt_045_c": { "type": ["number", "null"] },
         "hdt_18_c": { "type": ["number", "null"] },
         "source": { "type": ["string", "null"] },
-        "nu_assumed": { "type": ["number", "null"], "exclusiveMinimum": -1, "exclusiveMaximum": 0.5 }
+        "nu_assumed": { "type": ["number", "null"], "exclusiveMinimum": -1, "exclusiveMaximum": 0.5 },
+        "nu_xy": { "type": ["number", "null"], "exclusiveMinimum": -1, "exclusiveMaximum": 1 },
+        "nu_xz": { "type": ["number", "null"] },
+        "g_xz_mpa": { "type": ["number", "null"], "exclusiveMinimum": 0 }
       },
       "anyOf": [
         {

@@ -17,7 +17,7 @@ fails the build on a dependency that is only available under GPL, LGPL, AGPL,
 SSPL, or EUPL.
 
 Units are millimetres, newtons, and megapascals everywhere, including the C
-ABI and the JSON documents. Version `0.3.0` is a kernel with a locked oracle
+ABI and the JSON documents. Version `0.4.0` is a kernel with a locked oracle
 suite, not a mesher and not a nonlinear production solver. The
 [comparison](#how-this-compares) section states that boundary in the open.
 
@@ -103,7 +103,9 @@ simulation defaults, not design allowables. The canonical card schema is
 Polymer `print_anisotropy` keeps the legacy ratio fields and also publishes
 the unit-suffixed names `e_xy_mpa`, `e_z_mpa`, `sigma_t_xy_mpa`,
 `sigma_t_z_mpa`, `elongation_pct`, `hdt_045_c`, `hdt_18_c`, `source`, and
-`nu_assumed`.
+`nu_assumed`. Optional transversely isotropic constants are `nu_xy`, `nu_xz`,
+and `g_xz_mpa`. When those are omitted, `nu_xy = nu_xz = nu_assumed` and
+`G_xz = E_xy E_z / (E_xy + E_z + 2 nu_xz E_z)`.
 
 | id | family | what the card adds |
 | --- | --- | --- |
@@ -164,7 +166,49 @@ An invalid custom card returns the usual study envelope with
 
 A `static_structural` study with `build_direction: "z"` scales modulus and both
 strengths by those ratios. Metals ignore the direction. The scale is a
-transformed-isotropic shortcut: the element itself stays isotropic. `kt_c` is
+transformed-isotropic shortcut: the element itself stays isotropic. Studies
+that omit `print_setup` keep this 0.3.0 path, and isotropic `static_structural`
+results stay bit-identical to 0.3.0.
+
+`print_setup` switches T4/T10 elements to transversely isotropic 6×6
+elasticity. Voigt order is `[xx, yy, zz, xy, yz, zx]`, matching the existing
+FEA strain layout. Local Z is the build normal. `print_setup.rot` is a
+row-major 3×3 matrix or a flat 9-vector whose columns are the local print
+axes in world coordinates; column 2 is the build normal. `R` must satisfy
+`R^T R ≈ I` and `det(R) ≈ +1`. The world stiffness is the Bond rotation
+`T_ε^T D_local T_ε`.
+
+```json
+{
+  "schema_version": "1.0.0",
+  "study_type": "static_structural",
+  "material_id": "pa_cf",
+  "print_setup": {
+    "rot": [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]],
+    "infill_fraction": 1.0,
+    "infill_exponent": 1.0
+  },
+  "model": {
+    "kind": "cantilever_rect",
+    "length_mm": 40.0,
+    "width_mm": 8.0,
+    "height_mm": 8.0,
+    "load_n": 20.0,
+    "nx": 2,
+    "ny": 1,
+    "nz": 1,
+    "element": "t10"
+  }
+}
+```
+
+Infill scaling is explicit in the result: `E_eff = E * phi^n`, so the 6×6
+stiffness scales by `phi^n`, and `rho_eff = rho * phi`. Default `n = 1` is
+linear cellular scaling. Gibson-Ashby open-cell foams use `n = 2`. Per-element
+`element_infill`, `element_materials`, and `element_regions` (with a `regions`
+table) assign solid shells (`phi = 1`) and sparse cores (`0 < phi <= 1`).
+`examples/studies/pa_cf_shell_core_t10.json` is a rotated PA-CF shell+core T10
+mesh. `kt_c` is
 Kienzle `kc` at the recommended chip load and 0° rake, so the tangential models
 agree there. `kr_c` and `ka_c` are `kt_c` times library ratios 0.35 and 0.20
 for a generic carbide end mill. They are not coefficients identified from a
@@ -383,7 +427,7 @@ include(FetchContent)
 FetchContent_Declare(
     simcore
     GIT_REPOSITORY https://github.com/snadrus/simcore.git
-    GIT_TAG v0.3.0
+    GIT_TAG v0.4.0
 )
 FetchContent_MakeAvailable(simcore)
 target_link_libraries(solidexpress PRIVATE simcore::ffi)
@@ -616,13 +660,14 @@ against.
 
 ### Current boundary
 
-This is the honest scope of `0.3.0`. Items here are the roadmap, not silent
+This is the honest scope of `0.4.0`. Items here are the roadmap, not silent
 features.
 
 - Callers bring a tetrahedral mesh, or use the two structured generators
   (box beam, quarter cylinder). There is no automatic unstructured tet mesher
   and no replacement for Gmsh or Netgen in this repository.
-- The continuum model is small-strain isotropic linear elasticity. Plasticity,
+- The continuum model is small-strain linear elasticity: isotropic by default,
+  and transversely isotropic when `print_setup` is present. Plasticity,
   large deformation, continuum contact, buckling, modal, and thermal analysis
   are not implemented.
 - Clash is rigid triangle distance. It does not sweep a tool through stock and
@@ -635,8 +680,9 @@ features.
   large model.
 - Assembly is single-threaded, on purpose: the reduction order is part of the
   bit contract.
-- Polymer `build_direction: "z"` scales E, Sy, and Su. Metals ignore it. That
-  is a transformed-isotropic shortcut, not an orthotropic constitutive law.
+- Polymer `build_direction: "z"` still scales E, Sy, and Su on the 0.3.0
+  shortcut. `print_setup` is the transversely isotropic 6×6 path, including
+  arbitrary print orientation and per-element shell/core `phi`.
 - `kr_c` and `ka_c` are library ratios (0.35 and 0.20) times `kt_c`, not
   coefficients fit to a cutting test.
 

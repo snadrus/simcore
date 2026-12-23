@@ -183,8 +183,8 @@ func main() {
 	}
 	fmt.Printf("custom_petg_mpa %.6f\n", eCustom)
 
-	if version["result"] != "0.3.0" {
-		fatal(fmt.Errorf("expected version 0.3.0, got %v", version["result"]))
+	if version["result"] != "0.4.0" {
+		fatal(fmt.Errorf("expected version 0.4.0, got %v", version["result"]))
 	}
 
 	detail := call(6, "clearance_detail", map[string]any{
@@ -234,7 +234,38 @@ func main() {
 	}
 	fmt.Printf("lead_screw_mm %.6f\n", driven)
 
-	call(8, "shutdown", nil)
+	shellPath := "../../examples/studies/pa_cf_shell_core_t10.json"
+	shellBytes, err := os.ReadFile(shellPath)
+	if err != nil {
+		shellBytes, err = os.ReadFile("examples/studies/pa_cf_shell_core_t10.json")
+	}
+	if err != nil {
+		fatal(err)
+	}
+	var shellStudy map[string]any
+	if err := json.Unmarshal(shellBytes, &shellStudy); err != nil {
+		fatal(err)
+	}
+	shellRan := call(8, "run", shellStudy)
+	shellResult := shellRan["result"].(map[string]any)
+	if shellResult["status"] != "ok" {
+		fatal(fmt.Errorf("shell+core status %v messages %v", shellResult["status"], shellResult["messages"]))
+	}
+	shellBody := shellResult["result"].(map[string]any)
+	if shellBody["constitutive"] != "transversely_isotropic" {
+		fatal(fmt.Errorf("constitutive %v", shellBody["constitutive"]))
+	}
+	printSetup := shellBody["print_setup"].(map[string]any)
+	if printSetup["e_xy_mpa"].(float64) != 3860 || printSetup["e_z_mpa"].(float64) != 2180 {
+		fatal(fmt.Errorf("PA-CF print moduli %v %v", printSetup["e_xy_mpa"], printSetup["e_z_mpa"]))
+	}
+	maxU, _ := shellBody["max_displacement_mm"].(float64)
+	if maxU <= 0 {
+		fatal(fmt.Errorf("shell+core max_displacement_mm %v", shellBody["max_displacement_mm"]))
+	}
+	fmt.Printf("pa_cf_shell_core_mm %.6f\n", maxU)
+
+	call(9, "shutdown", nil)
 	if err := cmd.Wait(); err != nil {
 		fatal(err)
 	}
