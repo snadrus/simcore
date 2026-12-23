@@ -58,6 +58,28 @@ pub fn cantilever_rect_bending_mm(
 
 /// Packed xyz vertices and packed triangle indices. Returns canonical clearance JSON.
 #[wasm_bindgen]
+pub fn mesh_clearance_detail_json(
+    vertices_a: &[f64],
+    triangles_a: &[u32],
+    vertices_b: &[f64],
+    triangles_b: &[u32],
+) -> String {
+    let parsed = (|| {
+        let mesh_a = mesh_from_packed(vertices_a, triangles_a)?;
+        let mesh_b = mesh_from_packed(vertices_b, triangles_b)?;
+        let hit = collision::clearance_detail(&mesh_a, &mesh_b)?;
+        simcore::jsonutil::to_canonical(&serde_json::to_value(&hit).map_err(|err| {
+            simcore::SimError::new(err.to_string())
+        })?)
+    })();
+    match parsed {
+        Ok(text) => text,
+        Err(err) => error_json(&err.message),
+    }
+}
+
+/// Packed xyz vertices and packed triangle indices. Returns canonical clearance JSON.
+#[wasm_bindgen]
 pub fn mesh_clearance_json(
     vertices_a: &[f64],
     triangles_a: &[u32],

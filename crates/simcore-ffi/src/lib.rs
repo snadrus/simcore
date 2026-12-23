@@ -12,11 +12,28 @@ use std::os::raw::c_char;
 use std::panic::{self, AssertUnwindSafe};
 
 use simcore::cancel::CancelToken;
-use simcore::collision::{self, TriangleMesh};
+use simcore::collision::{self, CoupledKind, TriangleMesh};
 use simcore::fea::{self, cantilever_deflection, circular_section, rectangular_section};
 use simcore::kinematics;
 use simcore::study;
 use simcore::units;
+
+unsafe fn token_from_ptr(cancel: *const SimcoreCancelToken) -> CancelToken {
+    if cancel.is_null() {
+        CancelToken::never().clone()
+    } else {
+        (*cancel).inner.clone()
+    }
+}
+
+fn status_from_error(err: &simcore::SimError) -> i32 {
+    set_error(&err.message);
+    if err.canceled {
+        SIMCORE_CANCELED
+    } else {
+        SIMCORE_ARG
+    }
+}
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = RefCell::new(String::new());
@@ -629,6 +646,237 @@ pub unsafe extern "C" fn simcore_bisect_revolute(
     })
 }
 
+/// Closest-point clearance with triangle indices and clashing pairs, as JSON.
+///
+/// # Safety
+/// Mesh pointers follow [`simcore_mesh_clearance`]. `cancel` is null or live. `out` is valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn simcore_mesh_clearance_detail(
+    vertices_a: *const f64,
+    nvert_a: usize,
+    triangles_a: *const u32,
+    ntri_a: usize,
+    vertices_b: *const f64,
+    nvert_b: usize,
+    triangles_b: *const u32,
+    ntri_b: usize,
+    cancel: *const SimcoreCancelToken,
+    out: *mut SimcoreBuf,
+) -> i32 {
+    guard(|| {
+        let mesh_a = match read_mesh(vertices_a, nvert_a, triangles_a, ntri_a) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        let mesh_b = match read_mesh(vertices_b, nvert_b, triangles_b, ntri_b) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        let token = unsafe { token_from_ptr(cancel) };
+        match collision::clearance_detail_cancellable(&mesh_a, &mesh_b, &token) {
+            Ok(hit) => match serde_json::to_value(&hit)
+                .map_err(|err| simcore::SimError::new(err.to_string()))
+                .and_then(|value| simcore::jsonutil::to_canonical(&value))
+            {
+                Ok(text) => write_string(out, text),
+                Err(err) => status_from_error(&err),
+            },
+            Err(err) => status_from_error(&err),
+        }
+    })
+}
+
+/// Transform-aware pairwise clearance. `request_json` is a `mesh_clearance` study or `{bodies,...}`.
+///
+/// # Safety
+/// `request_json` is UTF-8 or null. `cancel` is null or live. `out` is valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn simcore_mesh_clearance_batch(
+    request_json: *const c_char,
+    cancel: *const SimcoreCancelToken,
+    out: *mut SimcoreBuf,
+) -> i32 {
+    guard(|| {
+        let text = match read_cstr(request_json) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        let token = unsafe { token_from_ptr(cancel) };
+        let mut value: serde_json::Value = match serde_json::from_str(text) {
+            Ok(value) => value,
+            Err(err) => {
+                set_error(&format!("batch json: {err}"));
+                return SIMCORE_ARG;
+            }
+        };
+        if value.get("study_type").is_none() {
+            value["schema_version"] = serde_json::json!("1.0.0");
+            value["study_type"] = serde_json::json!("mesh_clearance");
+        }
+        let body = study::run_value_cancellable(&value, &token);
+        let canceled = token.is_canceled() && study::study_was_canceled(&body);
+        match simcore::jsonutil::to_canonical(&body) {
+            Ok(text) => {
+                let rc = write_string(out, text);
+                if rc != SIMCORE_OK {
+                    return rc;
+                }
+                if canceled {
+                    set_error("canceled");
+                    SIMCORE_CANCELED
+                } else {
+                    SIMCORE_OK
+                }
+            }
+            Err(err) => status_from_error(&err),
+        }
+    })
+}
+
+/// Contact travel of a slider along an arbitrary axis.
+///
+/// # Safety
+/// Mesh pointers follow [`simcore_mesh_clearance`]. `cancel` is null or live. `travel_mm` is valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn simcore_bisect_slider(
+    vertices: *const f64,
+    nvert: usize,
+    triangles: *const u32,
+    ntri: usize,
+    fixed_vertices: *const f64,
+    nvert_fixed: usize,
+    fixed_triangles: *const u32,
+    ntri_fixed: usize,
+    axis_x: f64,
+    axis_y: f64,
+    axis_z: f64,
+    clear_mm: f64,
+    clash_mm: f64,
+    precision_mm: f64,
+    cancel: *const SimcoreCancelToken,
+    travel_mm: *mut f64,
+) -> i32 {
+    guard(|| {
+        if let Err(code) = require_out(travel_mm, "travel_mm") {
+            return code;
+        }
+        let moving = match read_mesh(vertices, nvert, triangles, ntri) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        let fixed = match read_mesh(fixed_vertices, nvert_fixed, fixed_triangles, ntri_fixed) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        let token = unsafe { token_from_ptr(cancel) };
+        match collision::bisect_slider_along_cancellable(
+            &moving,
+            &fixed,
+            [axis_x, axis_y, axis_z],
+            clear_mm,
+            clash_mm,
+            precision_mm,
+            &token,
+        ) {
+            Ok(hit) => {
+                *travel_mm = hit.value;
+                clear_error();
+                SIMCORE_OK
+            }
+            Err(err) => status_from_error(&err),
+        }
+    })
+}
+
+/// Coupled sweep bisection. `kind` is `rot_to_trans`, `rot_to_rot`, or `trans_to_trans`.
+///
+/// # Safety
+/// Mesh pointers follow [`simcore_mesh_clearance`]. `kind` is UTF-8. `cancel` is null or live.
+#[no_mangle]
+pub unsafe extern "C" fn simcore_bisect_coupled(
+    vertices: *const f64,
+    nvert: usize,
+    triangles: *const u32,
+    ntri: usize,
+    fixed_vertices: *const f64,
+    nvert_fixed: usize,
+    fixed_triangles: *const u32,
+    ntri_fixed: usize,
+    kind: *const c_char,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    axis_x: f64,
+    axis_y: f64,
+    axis_z: f64,
+    driven_origin_x: f64,
+    driven_origin_y: f64,
+    driven_origin_z: f64,
+    driven_axis_x: f64,
+    driven_axis_y: f64,
+    driven_axis_z: f64,
+    ratio: f64,
+    clear: f64,
+    clash: f64,
+    precision: f64,
+    cancel: *const SimcoreCancelToken,
+    driver_value: *mut f64,
+    driven_value: *mut f64,
+) -> i32 {
+    guard(|| {
+        if let Err(code) = require_out(driver_value, "driver_value") {
+            return code;
+        }
+        if let Err(code) = require_out(driven_value, "driven_value") {
+            return code;
+        }
+        let kind_text = match read_cstr(kind) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        let kind = match kind_text {
+            "rot_to_trans" => CoupledKind::RotToTrans,
+            "rot_to_rot" => CoupledKind::RotToRot,
+            "trans_to_trans" => CoupledKind::TransToTrans,
+            other => {
+                set_error(&format!("unknown coupled kind '{other}'"));
+                return SIMCORE_ARG;
+            }
+        };
+        let moving = match read_mesh(vertices, nvert, triangles, ntri) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        let fixed = match read_mesh(fixed_vertices, nvert_fixed, fixed_triangles, ntri_fixed) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
+        let token = unsafe { token_from_ptr(cancel) };
+        match collision::bisect_coupled_cancellable(
+            &moving,
+            &fixed,
+            kind,
+            [origin_x, origin_y, origin_z],
+            [axis_x, axis_y, axis_z],
+            [driven_origin_x, driven_origin_y, driven_origin_z],
+            [driven_axis_x, driven_axis_y, driven_axis_z],
+            ratio,
+            clear,
+            clash,
+            precision,
+            &token,
+        ) {
+            Ok(hit) => {
+                *driver_value = hit.driver_value;
+                *driven_value = hit.driven_value;
+                clear_error();
+                SIMCORE_OK
+            }
+            Err(err) => status_from_error(&err),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{c_char, CString};
@@ -665,7 +913,11 @@ mod tests {
             "simcore_kienzle",
             "simcore_crank_slider_x",
             "simcore_mesh_clearance",
+            "simcore_mesh_clearance_detail",
+            "simcore_mesh_clearance_batch",
             "simcore_bisect_revolute",
+            "simcore_bisect_slider",
+            "simcore_bisect_coupled",
             "simcore_buf_free",
             "SimcoreBuf",
         ] {
@@ -1119,5 +1371,141 @@ mod tests {
         let fresh = simcore_cancel_token_new();
         assert!(!unsafe { simcore_cancel_token_is_canceled(fresh) });
         unsafe { simcore_cancel_token_free(fresh) };
+    }
+
+    #[test]
+    fn v030_clearance_detail_slider_and_coupled_abi() {
+        let va = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let ta = [0u32, 1, 2];
+        let vb = [0.0, 0.0, 1.5, 1.0, 0.0, 1.5, 0.0, 1.0, 1.5];
+        let mut buf = SimcoreBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        let rc = unsafe {
+            simcore_mesh_clearance_detail(
+                va.as_ptr(),
+                3,
+                ta.as_ptr(),
+                1,
+                vb.as_ptr(),
+                3,
+                ta.as_ptr(),
+                1,
+                std::ptr::null(),
+                &mut buf,
+            )
+        };
+        assert_eq!(rc, SIMCORE_OK);
+        let text = take(&mut buf);
+        assert!(text.contains("\"tri_a\":0"));
+        assert!(text.contains("\"distance_mm\":1.5"));
+
+        let block_v = [
+            0.0, -5.0, -5.0, 10.0, -5.0, -5.0, 10.0, 5.0, -5.0, 0.0, 5.0, -5.0, 0.0, -5.0, 5.0,
+            10.0, -5.0, 5.0, 10.0, 5.0, 5.0, 0.0, 5.0, 5.0,
+        ];
+        let wall_v = [
+            50.0, -5.0, -5.0, 60.0, -5.0, -5.0, 60.0, 5.0, -5.0, 50.0, 5.0, -5.0, 50.0, -5.0, 5.0,
+            60.0, -5.0, 5.0, 60.0, 5.0, 5.0, 50.0, 5.0, 5.0,
+        ];
+        let box_t = [
+            0u32, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 3, 6, 2, 3, 7, 6, 0, 7, 3, 0,
+            4, 7, 1, 2, 6, 1, 6, 5,
+        ];
+        let mut travel = 0.0;
+        let rc = unsafe {
+            simcore_bisect_slider(
+                block_v.as_ptr(),
+                8,
+                box_t.as_ptr(),
+                12,
+                wall_v.as_ptr(),
+                8,
+                box_t.as_ptr(),
+                12,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                50.0,
+                0.001,
+                std::ptr::null(),
+                &mut travel,
+            )
+        };
+        assert_eq!(rc, SIMCORE_OK);
+        assert!((travel - 40.0).abs() <= 0.001, "travel {travel}");
+
+        let kind = CString::new("rot_to_rot").unwrap();
+        let flap_v = [0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 100.0, 0.0, 0.0];
+        let flap_t = [0u32, 1, 2];
+        let stop_v = [
+            70.0, 50.0, -10.0, 95.0, 50.0, -10.0, 95.0, 70.0, -10.0, 70.0, 70.0, -10.0, 70.0, 50.0,
+            10.0, 95.0, 50.0, 10.0, 95.0, 70.0, 10.0, 70.0, 70.0, 10.0,
+        ];
+        let mut driver = 0.0;
+        let mut driven = 0.0;
+        let rc = unsafe {
+            simcore_bisect_coupled(
+                flap_v.as_ptr(),
+                3,
+                flap_t.as_ptr(),
+                1,
+                stop_v.as_ptr(),
+                8,
+                box_t.as_ptr(),
+                12,
+                kind.as_ptr(),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                0.0,
+                45.0,
+                0.01,
+                std::ptr::null(),
+                &mut driver,
+                &mut driven,
+            )
+        };
+        assert_eq!(rc, SIMCORE_OK);
+        assert!((driver - 30.0).abs() <= 0.01, "driver {driver}");
+
+        let token = simcore_cancel_token_new();
+        unsafe { simcore_cancel_token_cancel(token) };
+        let mut travel = 0.0;
+        let rc = unsafe {
+            simcore_bisect_slider(
+                block_v.as_ptr(),
+                8,
+                box_t.as_ptr(),
+                12,
+                wall_v.as_ptr(),
+                8,
+                box_t.as_ptr(),
+                12,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                50.0,
+                0.001,
+                token,
+                &mut travel,
+            )
+        };
+        assert_eq!(rc, SIMCORE_CANCELED);
+        unsafe { simcore_cancel_token_free(token) };
     }
 }

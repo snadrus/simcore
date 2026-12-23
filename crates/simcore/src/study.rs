@@ -9,8 +9,9 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::assembly::{self, AssemblyJoint, BodyInput, CouplerInput, MateInput};
 use crate::cancel::CancelToken;
-use crate::collision::{self, TriangleMesh};
+use crate::collision::{self, BatchBody, CoupledKind, TriangleMesh};
 use crate::error::{SimError, SimResult};
 use crate::fea::{
     self, altintas_milling, bending_stress_mpa, cantilever_deflection, circular_section,
@@ -52,9 +53,11 @@ pub fn run_value_cancellable(value: &Value, cancel: &CancelToken) -> Value {
         "kinematic_clash" => run_kinematic(value, cancel),
         "static_structural" => run_structural(value, cancel),
         "cnc_cutting" => run_cnc(value, cancel),
+        "mesh_clearance" => run_mesh_clearance(value, cancel),
+        "assembly" => run_assembly(value, cancel),
         "" => Err(SimError::new("study_type is required")),
         other => Err(SimError::new(format!(
-            "unknown study_type '{other}', expected kinematic_clash, static_structural, or cnc_cutting"
+            "unknown study_type '{other}', expected kinematic_clash, static_structural, cnc_cutting, mesh_clearance, or assembly"
         ))),
     };
     match ran {
@@ -189,7 +192,27 @@ enum BisectSpec {
         clear: f64,
         clash: f64,
         precision: f64,
+        #[serde(default)]
+        axis: Option<[f64; 3]>,
     },
+    Coupled {
+        moving: String,
+        fixed: String,
+        coupling: CoupledKind,
+        origin_mm: [f64; 3],
+        axis: [f64; 3],
+        #[serde(default = "zero3")]
+        driven_origin_mm: [f64; 3],
+        driven_axis: [f64; 3],
+        ratio: f64,
+        clear: f64,
+        clash: f64,
+        precision: f64,
+    },
+}
+
+fn zero3() -> [f64; 3] {
+    [0.0, 0.0, 0.0]
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,6 +242,16 @@ struct KinematicStudy {
     bisect: Option<BisectSpec>,
     #[serde(default)]
     mechanism: Option<MechanismSpec>,
+    #[serde(default)]
+    clearance_detail: bool,
+    #[serde(default)]
+    bodies: Vec<BodyInput>,
+    #[serde(default)]
+    joints: Vec<AssemblyJoint>,
+    #[serde(default)]
+    couplers: Vec<CouplerInput>,
+    #[serde(default)]
+    mates: Vec<MateInput>,
 }
 
 fn run_kinematic(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
@@ -235,9 +268,10 @@ fn run_kinematic(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
         && study.mechanism.is_none()
         && study.pairs.is_empty()
         && study.bisect.is_none()
+        && study.bodies.is_empty()
     {
         return Err(SimError::new(
-            "kinematic_clash needs a chain, a mechanism, a pair, or a bisection",
+            "kinematic_clash needs a chain, a mechanism, a pair, a bisection, or an assembly",
         ));
     }
 
@@ -246,8 +280,22 @@ fn run_kinematic(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
     let chain = if study.chain.is_empty() {
         None
     } else {
-        let solved = kinematics::solve_chain(&study.chain)?;
+        let solved = kinematics::solve_chain_cancellable(&study.chain, cancel)?;
         limit_reached = solved.limit_reached;
+        Some(solved)
+    };
+
+    let assembly = if study.bodies.is_empty() {
+        None
+    } else {
+        let solved = assembly::solve_assembly_cancellable(
+            &study.bodies,
+            &study.joints,
+            &study.couplers,
+            &study.mates,
+            cancel,
+        )?;
+        limit_reached |= solved.limit_reached;
         Some(solved)
     };
 
@@ -284,31 +332,90 @@ fn run_kinematic(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
             ))
         })?;
         cancel.check()?;
-        let hit = collision::clearance_cancellable(left, right, cancel)?;
-        clash |= hit.clash;
-        clearances.push(json!({
-            "a": pair[0],
-            "b": pair[1],
-            "clash": hit.clash,
-            "distance_mm": hit.distance_mm,
-            "point_a_mm": hit.point_a_mm,
-            "point_b_mm": hit.point_b_mm,
-            "tag_a": hit.tag_a,
-            "tag_b": hit.tag_b,
-        }));
+        if study.clearance_detail {
+            let hit = collision::clearance_detail_cancellable(left, right, cancel)?;
+            clash |= hit.clash;
+            clearances.push(json!({
+                "a": pair[0],
+                "b": pair[1],
+                "clash": hit.clash,
+                "clashing_pairs": hit.clashing_pairs,
+                "distance_mm": hit.distance_mm,
+                "point_a_mm": hit.point_a_mm,
+                "point_b_mm": hit.point_b_mm,
+                "tag_a": hit.tag_a,
+                "tag_b": hit.tag_b,
+                "tri_a": hit.tri_a,
+                "tri_b": hit.tri_b,
+            }));
+        } else {
+            let hit = collision::clearance_cancellable(left, right, cancel)?;
+            clash |= hit.clash;
+            clearances.push(json!({
+                "a": pair[0],
+                "b": pair[1],
+                "clash": hit.clash,
+                "distance_mm": hit.distance_mm,
+                "point_a_mm": hit.point_a_mm,
+                "point_b_mm": hit.point_b_mm,
+                "tag_a": hit.tag_a,
+                "tag_b": hit.tag_b,
+            }));
+        }
     }
 
     let bisect = if let Some(spec) = &study.bisect {
         let (moving_name, fixed_name) = match spec {
             BisectSpec::Revolute { moving, fixed, .. }
-            | BisectSpec::Slider { moving, fixed, .. } => (moving, fixed),
+            | BisectSpec::Slider { moving, fixed, .. }
+            | BisectSpec::Coupled { moving, fixed, .. } => (moving, fixed),
         };
         // Bisection uses the stored local meshes. Chain frames are applied
         // only to pair clearance, so a caller can sweep a joint without the
         // posed angle baked into the mesh.
         let moving = local_mesh(&study.meshes, moving_name)?;
         let fixed = local_mesh(&study.meshes, fixed_name)?;
-        let hit = match spec {
+        messages.push(
+            "bisection uses stored mesh coordinates and does not set the study clash flag".into(),
+        );
+        match spec {
+            BisectSpec::Coupled {
+                coupling,
+                origin_mm,
+                axis,
+                driven_origin_mm,
+                driven_axis,
+                ratio,
+                clear,
+                clash: clash_sample,
+                precision,
+                ..
+            } => {
+                let hit = collision::bisect_coupled_cancellable(
+                    &moving,
+                    &fixed,
+                    *coupling,
+                    *origin_mm,
+                    *axis,
+                    *driven_origin_mm,
+                    *driven_axis,
+                    *ratio,
+                    *clear,
+                    *clash_sample,
+                    *precision,
+                    cancel,
+                )?;
+                Some(json!({
+                    "clash_at_value": hit.clash,
+                    "clearance_at_value_mm": hit.clearance_at_value_mm,
+                    "driven_value": hit.driven_value,
+                    "iterations": hit.iterations,
+                    "kind": hit.kind,
+                    "precision": hit.precision,
+                    "ratio": hit.ratio,
+                    "value": hit.driver_value,
+                }))
+            }
             BisectSpec::Revolute {
                 origin_mm,
                 axis,
@@ -316,40 +423,61 @@ fn run_kinematic(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
                 clash: clash_sample,
                 precision,
                 ..
-            } => collision::bisect_revolute_cancellable(
-                &moving,
-                &fixed,
-                *origin_mm,
-                *axis,
-                *clear,
-                *clash_sample,
-                *precision,
-                cancel,
-            )?,
+            } => {
+                let hit = collision::bisect_revolute_cancellable(
+                    &moving,
+                    &fixed,
+                    *origin_mm,
+                    *axis,
+                    *clear,
+                    *clash_sample,
+                    *precision,
+                    cancel,
+                )?;
+                Some(json!({
+                    "clash_at_value": hit.clash,
+                    "clearance_at_value_mm": hit.clearance_at_value_mm,
+                    "iterations": hit.iterations,
+                    "precision": hit.precision,
+                    "value": hit.value,
+                }))
+            }
             BisectSpec::Slider {
                 clear,
                 clash: clash_sample,
                 precision,
+                axis,
                 ..
-            } => collision::bisect_slider_cancellable(
-                &moving,
-                &fixed,
-                *clear,
-                *clash_sample,
-                *precision,
-                cancel,
-            )?,
-        };
-        messages.push(
-            "bisection uses stored mesh coordinates and does not set the study clash flag".into(),
-        );
-        Some(json!({
-            "clash_at_value": hit.clash,
-            "clearance_at_value_mm": hit.clearance_at_value_mm,
-            "iterations": hit.iterations,
-            "precision": hit.precision,
-            "value": hit.value,
-        }))
+            } => {
+                let hit = if let Some(axis) = axis {
+                    collision::bisect_slider_along_cancellable(
+                        &moving,
+                        &fixed,
+                        *axis,
+                        *clear,
+                        *clash_sample,
+                        *precision,
+                        cancel,
+                    )?
+                } else {
+                    collision::bisect_slider_cancellable(
+                        &moving,
+                        &fixed,
+                        *clear,
+                        *clash_sample,
+                        *precision,
+                        cancel,
+                    )?
+                };
+                Some(json!({
+                    "clash_at_value": hit.clash,
+                    "clearance_at_value_mm": hit.clearance_at_value_mm,
+                    "iterations": hit.iterations,
+                    "precision": hit.precision,
+                    "value": hit.value,
+                }))
+            }
+        }
     } else {
         None
     };
@@ -380,17 +508,117 @@ fn run_kinematic(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
             .map_err(|err| SimError::new(format!("chain json: {err}")))?,
         None => Value::Null,
     };
+    let mut result = json!({
+        "bisect": bisect,
+        "chain": chain_json,
+        "clearances": clearances,
+        "mechanism": mechanism,
+    });
+    if let Some(solved) = &assembly {
+        result["assembly"] = serde_json::to_value(solved)
+            .map_err(|err| SimError::new(format!("assembly json: {err}")))?;
+    }
     Ok(envelope(
         "kinematic_clash",
         limit_reached,
         clash,
         messages,
-        json!({
-            "bisect": bisect,
-            "chain": chain_json,
-            "clearances": clearances,
-            "mechanism": mechanism,
-        }),
+        result,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MeshClearanceStudy {
+    schema_version: String,
+    study_type: String,
+    #[serde(default)]
+    bodies: Vec<BatchBody>,
+    #[serde(default)]
+    fit_tolerance_mm: f64,
+    #[serde(default)]
+    ignore_smaller_than_mm: f64,
+    #[serde(default)]
+    vertices_a: Vec<[f64; 3]>,
+    #[serde(default)]
+    triangles_a: Vec<[u32; 3]>,
+    #[serde(default)]
+    vertices_b: Vec<[f64; 3]>,
+    #[serde(default)]
+    triangles_b: Vec<[u32; 3]>,
+}
+
+fn run_mesh_clearance(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
+    let study: MeshClearanceStudy = serde_json::from_value(value.clone())
+        .map_err(|err| SimError::new(format!("mesh_clearance: {err}")))?;
+    check_version(&study.schema_version)?;
+    if study.study_type != "mesh_clearance" {
+        return Err(SimError::new("study_type does not match mesh_clearance"));
+    }
+    cancel.check()?;
+    if !study.bodies.is_empty() {
+        let batch = collision::batch_clearance_cancellable(
+            &study.bodies,
+            study.fit_tolerance_mm,
+            study.ignore_smaller_than_mm,
+            cancel,
+        )?;
+        let clash = batch.pairs.iter().any(|pair| pair.class == "clash");
+        return Ok(envelope(
+            "mesh_clearance",
+            false,
+            clash,
+            Vec::new(),
+            serde_json::to_value(batch).map_err(|err| SimError::new(format!("batch json: {err}")))?,
+        ));
+    }
+    let mesh_a = TriangleMesh::new(study.vertices_a, study.triangles_a, Vec::new())?;
+    let mesh_b = TriangleMesh::new(study.vertices_b, study.triangles_b, Vec::new())?;
+    let hit = collision::clearance_detail_cancellable(&mesh_a, &mesh_b, cancel)?;
+    Ok(envelope(
+        "mesh_clearance",
+        false,
+        hit.clash,
+        Vec::new(),
+        serde_json::to_value(hit).map_err(|err| SimError::new(format!("detail json: {err}")))?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssemblyStudy {
+    schema_version: String,
+    study_type: String,
+    #[serde(default)]
+    bodies: Vec<BodyInput>,
+    #[serde(default)]
+    joints: Vec<AssemblyJoint>,
+    #[serde(default)]
+    couplers: Vec<CouplerInput>,
+    #[serde(default)]
+    mates: Vec<MateInput>,
+}
+
+fn run_assembly(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
+    let study: AssemblyStudy = serde_json::from_value(value.clone())
+        .map_err(|err| SimError::new(format!("assembly: {err}")))?;
+    check_version(&study.schema_version)?;
+    if study.study_type != "assembly" {
+        return Err(SimError::new("study_type does not match assembly"));
+    }
+    let solved = assembly::solve_assembly_cancellable(
+        &study.bodies,
+        &study.joints,
+        &study.couplers,
+        &study.mates,
+        cancel,
+    )?;
+    Ok(envelope(
+        "assembly",
+        solved.limit_reached,
+        false,
+        Vec::new(),
+        serde_json::to_value(&solved).map_err(|err| SimError::new(format!("assembly json: {err}")))?,
     ))
 }
 
@@ -1580,5 +1808,70 @@ mod tests {
         let value = run_value_cancellable(&study, &token);
         assert_eq!(value["status"], "error");
         assert!(study_was_canceled(&value), "{value}");
+    }
+
+    #[test]
+    fn mesh_clearance_study_reports_detail_and_batch_classes() {
+        let detail = json!({
+            "schema_version": "1.0.0",
+            "study_type": "mesh_clearance",
+            "vertices_a": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "triangles_a": [[0, 1, 2]],
+            "vertices_b": [[0.0, 0.0, 1.5], [1.0, 0.0, 1.5], [0.0, 1.0, 1.5]],
+            "triangles_b": [[0, 1, 2]]
+        });
+        let value = run_ok(&detail);
+        assert_eq!(value["result"]["tri_a"], 0);
+        assert_eq!(value["result"]["tri_b"], 0);
+        assert!((value["result"]["distance_mm"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+
+        let batch = json!({
+            "schema_version": "1.0.0",
+            "study_type": "mesh_clearance",
+            "fit_tolerance_mm": 0.25,
+            "bodies": [
+                {
+                    "id": "a",
+                    "vertices_mm": [[0.0,0.0,0.0],[10.0,0.0,0.0],[10.0,10.0,0.0],[0.0,10.0,0.0],[0.0,0.0,10.0],[10.0,0.0,10.0],[10.0,10.0,10.0],[0.0,10.0,10.0]],
+                    "triangles": [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[3,6,2],[3,7,6],[0,7,3],[0,4,7],[1,2,6],[1,6,5]]
+                },
+                {
+                    "id": "b",
+                    "vertices_mm": [[0.0,0.0,0.0],[10.0,0.0,0.0],[10.0,10.0,0.0],[0.0,10.0,0.0],[0.0,0.0,10.0],[10.0,0.0,10.0],[10.0,10.0,10.0],[0.0,10.0,10.0]],
+                    "triangles": [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[3,6,2],[3,7,6],[0,7,3],[0,4,7],[1,2,6],[1,6,5]],
+                    "translation_mm": [12.0, 0.0, 0.0]
+                }
+            ]
+        });
+        let value = run_ok(&batch);
+        assert_eq!(value["result"]["pairs"][0]["class"], "clear");
+    }
+
+    #[test]
+    fn assembly_study_solves_lead_screw_and_cancels() {
+        let study = json!({
+            "schema_version": "1.0.0",
+            "study_type": "assembly",
+            "bodies": [
+                {"id": "ground", "fixed": true},
+                {"id": "screw", "fixed": false},
+                {"id": "nut", "fixed": false}
+            ],
+            "joints": [
+                {"id": "spin", "parent": "ground", "child": "screw", "joint": {"type": "revolute", "origin_mm": [0.0,0.0,0.0], "axis": [0.0,0.0,1.0], "angle_deg": 360.0, "min_deg": -3600.0, "max_deg": 3600.0}},
+                {"id": "travel", "parent": "ground", "child": "nut", "joint": {"type": "slider", "origin_mm": [0.0,0.0,0.0], "axis": [1.0,0.0,0.0], "displacement_mm": 0.0, "min_mm": -100.0, "max_mm": 100.0}}
+            ],
+            "couplers": [
+                {"id": "lead", "driver": "spin", "driven": "travel", "ratio": 0.013888888888888888, "kind": "rot_to_trans"}
+            ]
+        });
+        let value = run_ok(&study);
+        let travel = value["result"]["couplers"][0]["driven_value"].as_f64().unwrap();
+        assert!((travel - 5.0).abs() < 1e-9, "travel {travel}");
+
+        let token = CancelToken::cancel_after_checks(1);
+        let canceled = run_value_cancellable(&study, &token);
+        assert_eq!(canceled["status"], "error");
+        assert!(study_was_canceled(&canceled), "{canceled}");
     }
 }

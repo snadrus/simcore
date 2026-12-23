@@ -62,6 +62,40 @@ impl TriangleMesh {
         }
     }
 
+    /// Apply a rigid transform given as a 3×3 rotation and a translation in mm.
+    pub fn transformed_rt(&self, rotation: [[f64; 3]; 3], translation_mm: [f64; 3]) -> Self {
+        Self {
+            vertices_mm: self
+                .vertices_mm
+                .iter()
+                .map(|p| {
+                    [
+                        rotation[0][0] * p[0]
+                            + rotation[0][1] * p[1]
+                            + rotation[0][2] * p[2]
+                            + translation_mm[0],
+                        rotation[1][0] * p[0]
+                            + rotation[1][1] * p[1]
+                            + rotation[1][2] * p[2]
+                            + translation_mm[1],
+                        rotation[2][0] * p[0]
+                            + rotation[2][1] * p[1]
+                            + rotation[2][2] * p[2]
+                            + translation_mm[2],
+                    ]
+                })
+                .collect(),
+            triangles: self.triangles.clone(),
+            face_tags: self.face_tags.clone(),
+        }
+    }
+
+    /// Apply a row-major rigid 4×4 matrix. The last row must be `[0, 0, 0, 1]`.
+    pub fn transformed_matrix(&self, matrix: [[f64; 4]; 4]) -> SimResult<Self> {
+        let (rotation, translation) = rigid_from_matrix(matrix)?;
+        Ok(self.transformed_rt(rotation, translation))
+    }
+
     pub fn translated(&self, delta: [f64; 3]) -> Self {
         Self {
             vertices_mm: self
@@ -282,6 +316,8 @@ struct Witness {
     point_b: [f64; 3],
     tag_a: i64,
     tag_b: i64,
+    tri_a: u32,
+    tri_b: u32,
 }
 
 pub fn clearance(a: &TriangleMesh, b: &TriangleMesh) -> SimResult<Clearance> {
@@ -305,6 +341,8 @@ pub fn clearance_cancellable(
         point_b: [0.0; 3],
         tag_a: 0,
         tag_b: 0,
+        tri_a: 0,
+        tri_b: 0,
     };
     query(a, b, &ba, &bb, 0, 0, &mut best, cancel)?;
     if !best.distance.is_finite() {
@@ -355,6 +393,8 @@ fn query(
                     best.point_b = pb;
                     best.tag_a = a.face_tags[ta as usize];
                     best.tag_b = b.face_tags[tb as usize];
+                    best.tri_a = ta;
+                    best.tri_b = tb;
                 }
             }
         }
@@ -561,14 +601,16 @@ fn segment_triangle(p: [f64; 3], q: [f64; 3], tri: [[f64; 3]; 3]) -> Option<[f64
         return None;
     }
     let t = kinematics::dot3(edge2, qvec) * inv;
-    if (-1e-9..=1.0 + 1e-9).contains(&t) {
-        Some(kinematics::add3(
-            p,
-            kinematics::scale3(dir, t.clamp(0.0, 1.0)),
-        ))
-    } else {
-        None
+    // Endpoint or coplanar contact is coincident, not a piercing clash.
+    if t > 1e-8 && t < 1.0 - 1e-8 {
+        let n = kinematics::cross(edge1, edge2);
+        let side_p = kinematics::dot3(n, kinematics::sub3(p, tri[0]));
+        let side_q = kinematics::dot3(n, kinematics::sub3(q, tri[0]));
+        if side_p * side_q < 0.0 {
+            return Some(kinematics::add3(p, kinematics::scale3(dir, t)));
+        }
     }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -741,6 +783,635 @@ pub fn bisect_slider_cancellable(
     Ok(BisectResult {
         value: nzero(value),
         precision: precision_mm,
+        clearance_at_value_mm: final_hit.distance_mm,
+        iterations,
+        clash: final_hit.clash,
+    })
+}
+
+const COINCIDENT_EPS_MM: f64 = 1.0e-8;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ClearanceDetail {
+    pub distance_mm: f64,
+    pub clash: bool,
+    pub point_a_mm: [f64; 3],
+    pub point_b_mm: [f64; 3],
+    pub tag_a: i64,
+    pub tag_b: i64,
+    pub tri_a: u32,
+    pub tri_b: u32,
+    /// Clashing triangle index pairs `(tri_a, tri_b)`, sorted by `tri_a` then `tri_b`.
+    pub clashing_pairs: Vec<[u32; 2]>,
+}
+
+/// Closest-point query that also reports triangle indices and every clashing pair.
+pub fn clearance_detail(a: &TriangleMesh, b: &TriangleMesh) -> SimResult<ClearanceDetail> {
+    clearance_detail_cancellable(a, b, CancelToken::never())
+}
+
+pub fn clearance_detail_cancellable(
+    a: &TriangleMesh,
+    b: &TriangleMesh,
+    cancel: &CancelToken,
+) -> SimResult<ClearanceDetail> {
+    cancel.check()?;
+    let ba = build_bvh(a, cancel)?;
+    let bb = build_bvh(b, cancel)?;
+    if ba.nodes.is_empty() || bb.nodes.is_empty() {
+        return Err(SimError::new("cannot query an empty mesh"));
+    }
+    let mut best = Witness {
+        distance: f64::INFINITY,
+        point_a: [0.0; 3],
+        point_b: [0.0; 3],
+        tag_a: 0,
+        tag_b: 0,
+        tri_a: 0,
+        tri_b: 0,
+    };
+    query(a, b, &ba, &bb, 0, 0, &mut best, cancel)?;
+    if !best.distance.is_finite() {
+        return Err(SimError::new("clearance query produced no witness"));
+    }
+    let clash = best.distance <= CLASH_EPS_MM;
+    let mut clashing_pairs = Vec::new();
+    if clash {
+        collect_clashes(a, b, &ba, &bb, 0, 0, &mut clashing_pairs, cancel)?;
+        clashing_pairs.sort_unstable();
+        clashing_pairs.dedup();
+    }
+    Ok(ClearanceDetail {
+        distance_mm: if clash { 0.0 } else { nzero(best.distance) },
+        clash,
+        point_a_mm: sanitize(best.point_a),
+        point_b_mm: sanitize(best.point_b),
+        tag_a: best.tag_a,
+        tag_b: best.tag_b,
+        tri_a: best.tri_a,
+        tri_b: best.tri_b,
+        clashing_pairs,
+    })
+}
+
+fn collect_clashes(
+    a: &TriangleMesh,
+    b: &TriangleMesh,
+    ba: &Bvh,
+    bb: &Bvh,
+    ia: i32,
+    ib: i32,
+    pairs: &mut Vec<[u32; 2]>,
+    cancel: &CancelToken,
+) -> SimResult<()> {
+    cancel.check()?;
+    let na = &ba.nodes[ia as usize];
+    let nb = &bb.nodes[ib as usize];
+    if na.aabb.separation(nb.aabb) > CLASH_EPS_MM {
+        return Ok(());
+    }
+    let a_leaf = na.left < 0;
+    let b_leaf = nb.left < 0;
+    if a_leaf && b_leaf {
+        for ka in 0..na.count {
+            let ta = ba.order[(na.start + ka) as usize];
+            for kb in 0..nb.count {
+                let tb = bb.order[(nb.start + kb) as usize];
+                let (dist, _, _) = triangle_distance(triangle(a, ta), triangle(b, tb));
+                if dist <= CLASH_EPS_MM {
+                    pairs.push([ta, tb]);
+                }
+            }
+        }
+        return Ok(());
+    }
+    let descend_a = !a_leaf && (b_leaf || na.aabb.extent_sum() >= nb.aabb.extent_sum());
+    if descend_a {
+        collect_clashes(a, b, ba, bb, na.left, ib, pairs, cancel)?;
+        collect_clashes(a, b, ba, bb, na.right, ib, pairs, cancel)?;
+    } else {
+        collect_clashes(a, b, ba, bb, ia, nb.left, pairs, cancel)?;
+        collect_clashes(a, b, ba, bb, ia, nb.right, pairs, cancel)?;
+    }
+    Ok(())
+}
+
+fn triangles_penetrate(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+    for edge in edges(a) {
+        if segment_triangle(edge[0], edge[1], b).is_some() {
+            return true;
+        }
+    }
+    for edge in edges(b) {
+        if segment_triangle(edge[0], edge[1], a).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn meshes_penetrate(
+    a: &TriangleMesh,
+    b: &TriangleMesh,
+    ba: &Bvh,
+    bb: &Bvh,
+    ia: i32,
+    ib: i32,
+    cancel: &CancelToken,
+) -> SimResult<bool> {
+    cancel.check()?;
+    let na = &ba.nodes[ia as usize];
+    let nb = &bb.nodes[ib as usize];
+    if na.aabb.separation(nb.aabb) > CLASH_EPS_MM {
+        return Ok(false);
+    }
+    let a_leaf = na.left < 0;
+    let b_leaf = nb.left < 0;
+    if a_leaf && b_leaf {
+        for ka in 0..na.count {
+            let ta = ba.order[(na.start + ka) as usize];
+            for kb in 0..nb.count {
+                let tb = bb.order[(nb.start + kb) as usize];
+                if triangles_penetrate(triangle(a, ta), triangle(b, tb)) {
+                    return Ok(true);
+                }
+            }
+        }
+        return Ok(false);
+    }
+    let descend_a = !a_leaf && (b_leaf || na.aabb.extent_sum() >= nb.aabb.extent_sum());
+    if descend_a {
+        if meshes_penetrate(a, b, ba, bb, na.left, ib, cancel)? {
+            return Ok(true);
+        }
+        meshes_penetrate(a, b, ba, bb, na.right, ib, cancel)
+    } else {
+        if meshes_penetrate(a, b, ba, bb, ia, nb.left, cancel)? {
+            return Ok(true);
+        }
+        meshes_penetrate(a, b, ba, bb, ia, nb.right, cancel)
+    }
+}
+
+fn mesh_aabb_diagonal(mesh: &TriangleMesh) -> f64 {
+    let mut min = mesh.vertices_mm[0];
+    let mut max = mesh.vertices_mm[0];
+    for p in &mesh.vertices_mm {
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    kinematics::norm3(kinematics::sub3(max, min))
+}
+
+/// Parse a rigid 4×4 into a rotation and translation. Rejects a non-rigid matrix.
+pub fn rigid_from_matrix(matrix: [[f64; 4]; 4]) -> SimResult<([[f64; 3]; 3], [f64; 3])> {
+    for i in 0..4 {
+        for j in 0..4 {
+            units::require_finite(&format!("matrix[{i}][{j}]"), matrix[i][j])?;
+        }
+    }
+    if (matrix[3][0]).abs() > 1e-9
+        || (matrix[3][1]).abs() > 1e-9
+        || (matrix[3][2]).abs() > 1e-9
+        || (matrix[3][3] - 1.0).abs() > 1e-9
+    {
+        return Err(SimError::new("rigid 4x4 last row must be [0, 0, 0, 1]"));
+    }
+    let rotation = [
+        [matrix[0][0], matrix[0][1], matrix[0][2]],
+        [matrix[1][0], matrix[1][1], matrix[1][2]],
+        [matrix[2][0], matrix[2][1], matrix[2][2]],
+    ];
+    let translation = [matrix[0][3], matrix[1][3], matrix[2][3]];
+    for i in 0..3 {
+        let n = kinematics::norm3(rotation[i]);
+        if (n - 1.0).abs() > 1e-6 {
+            return Err(SimError::new("rigid 4x4 rotation rows must be unit length"));
+        }
+    }
+    let det = rotation[0][0] * (rotation[1][1] * rotation[2][2] - rotation[1][2] * rotation[2][1])
+        - rotation[0][1] * (rotation[1][0] * rotation[2][2] - rotation[1][2] * rotation[2][0])
+        + rotation[0][2] * (rotation[1][0] * rotation[2][1] - rotation[1][1] * rotation[2][0]);
+    if (det - 1.0).abs() > 1e-5 {
+        return Err(SimError::new("rigid 4x4 rotation must have determinant +1"));
+    }
+    Ok((rotation, translation))
+}
+
+pub fn identity_matrix() -> [[f64; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchBody {
+    pub id: String,
+    pub vertices_mm: Vec<[f64; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    #[serde(default)]
+    pub face_tags: Vec<i64>,
+    /// Row-major 4×4. Identity when omitted.
+    #[serde(default)]
+    pub matrix: Option<[[f64; 4]; 4]>,
+    #[serde(default)]
+    pub rotation: Option<[[f64; 3]; 3]>,
+    #[serde(default)]
+    pub translation_mm: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BatchPairResult {
+    pub body_a: String,
+    pub body_b: String,
+    pub class: String,
+    pub distance_mm: f64,
+    pub clash: bool,
+    pub point_a_mm: [f64; 3],
+    pub point_b_mm: [f64; 3],
+    pub tri_a: u32,
+    pub tri_b: u32,
+    pub clashing_pairs: Vec<[u32; 2]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BatchClearance {
+    pub pairs: Vec<BatchPairResult>,
+    pub ignored_pairs: Vec<[String; 2]>,
+    pub fit_tolerance_mm: f64,
+    pub ignore_smaller_than_mm: f64,
+}
+
+fn place_batch_body(body: &BatchBody) -> SimResult<(String, TriangleMesh)> {
+    if body.id.is_empty() {
+        return Err(SimError::new("batch body id is empty"));
+    }
+    let mesh = TriangleMesh::new(
+        body.vertices_mm.clone(),
+        body.triangles.clone(),
+        body.face_tags.clone(),
+    )?;
+    let placed = if let Some(matrix) = body.matrix {
+        mesh.transformed_matrix(matrix)?
+    } else if body.rotation.is_some() || body.translation_mm.is_some() {
+        let rotation = body.rotation.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let translation = body.translation_mm.unwrap_or([0.0, 0.0, 0.0]);
+        for i in 0..3 {
+            for j in 0..3 {
+                units::require_finite(&format!("rotation[{i}][{j}]"), rotation[i][j])?;
+            }
+            units::require_finite(&format!("translation_mm[{i}]"), translation[i])?;
+        }
+        mesh.transformed_rt(rotation, translation)
+    } else {
+        mesh
+    };
+    Ok((body.id.clone(), placed))
+}
+
+fn classify_pair(
+    distance_mm: f64,
+    penetrating: bool,
+    fit_tolerance_mm: f64,
+) -> &'static str {
+    if penetrating {
+        "clash"
+    } else if distance_mm <= COINCIDENT_EPS_MM {
+        "coincident"
+    } else if distance_mm <= fit_tolerance_mm {
+        "fit"
+    } else {
+        "clear"
+    }
+}
+
+/// Pairwise transform-aware clearance. Pair order is sorted `(id_a, id_b)` with `id_a < id_b`.
+pub fn batch_clearance(
+    bodies: &[BatchBody],
+    fit_tolerance_mm: f64,
+    ignore_smaller_than_mm: f64,
+) -> SimResult<BatchClearance> {
+    batch_clearance_cancellable(
+        bodies,
+        fit_tolerance_mm,
+        ignore_smaller_than_mm,
+        CancelToken::never(),
+    )
+}
+
+pub fn batch_clearance_cancellable(
+    bodies: &[BatchBody],
+    fit_tolerance_mm: f64,
+    ignore_smaller_than_mm: f64,
+    cancel: &CancelToken,
+) -> SimResult<BatchClearance> {
+    cancel.check()?;
+    let fit_tolerance_mm = units::require_finite("fit_tolerance_mm", fit_tolerance_mm)?;
+    if fit_tolerance_mm < 0.0 {
+        return Err(SimError::new("fit_tolerance_mm must be >= 0"));
+    }
+    let ignore_smaller_than_mm =
+        units::require_finite("ignore_smaller_than_mm", ignore_smaller_than_mm)?;
+    if ignore_smaller_than_mm < 0.0 {
+        return Err(SimError::new("ignore_smaller_than_mm must be >= 0"));
+    }
+    if bodies.len() < 2 {
+        return Err(SimError::new("batch clearance needs at least two bodies"));
+    }
+    let mut placed: BTreeMap<String, TriangleMesh> = BTreeMap::new();
+    for body in bodies {
+        cancel.check()?;
+        let (id, mesh) = place_batch_body(body)?;
+        if placed.contains_key(&id) {
+            return Err(SimError::new(format!("batch body id '{id}' is duplicated")));
+        }
+        placed.insert(id, mesh);
+    }
+    let ids: Vec<String> = placed.keys().cloned().collect();
+    let mut pairs = Vec::new();
+    let mut ignored_pairs = Vec::new();
+    for i in 0..ids.len() {
+        for j in (i + 1)..ids.len() {
+            cancel.check()?;
+            let id_a = &ids[i];
+            let id_b = &ids[j];
+            let mesh_a = &placed[id_a];
+            let mesh_b = &placed[id_b];
+            if ignore_smaller_than_mm > 0.0 {
+                let smaller = mesh_aabb_diagonal(mesh_a).min(mesh_aabb_diagonal(mesh_b));
+                if smaller < ignore_smaller_than_mm {
+                    ignored_pairs.push([id_a.clone(), id_b.clone()]);
+                    continue;
+                }
+            }
+            let detail = clearance_detail_cancellable(mesh_a, mesh_b, cancel)?;
+            let ba = build_bvh(mesh_a, cancel)?;
+            let bb = build_bvh(mesh_b, cancel)?;
+            let penetrating = meshes_penetrate(mesh_a, mesh_b, &ba, &bb, 0, 0, cancel)?;
+            let class = classify_pair(detail.distance_mm, penetrating, fit_tolerance_mm);
+            pairs.push(BatchPairResult {
+                body_a: id_a.clone(),
+                body_b: id_b.clone(),
+                class: class.to_string(),
+                distance_mm: detail.distance_mm,
+                clash: class == "clash",
+                point_a_mm: detail.point_a_mm,
+                point_b_mm: detail.point_b_mm,
+                tri_a: detail.tri_a,
+                tri_b: detail.tri_b,
+                clashing_pairs: if class == "clash" || class == "coincident" {
+                    detail.clashing_pairs
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+    }
+    Ok(BatchClearance {
+        pairs,
+        ignored_pairs,
+        fit_tolerance_mm: nzero(fit_tolerance_mm),
+        ignore_smaller_than_mm: nzero(ignore_smaller_than_mm),
+    })
+}
+
+/// Bisect a translation along an arbitrary axis. Travel is millimetres along the unit axis.
+pub fn bisect_slider_along(
+    moving: &TriangleMesh,
+    fixed: &TriangleMesh,
+    axis: [f64; 3],
+    clear_mm: f64,
+    clash_mm: f64,
+    precision_mm: f64,
+) -> SimResult<BisectResult> {
+    bisect_slider_along_cancellable(
+        moving,
+        fixed,
+        axis,
+        clear_mm,
+        clash_mm,
+        precision_mm,
+        CancelToken::never(),
+    )
+}
+
+pub fn bisect_slider_along_cancellable(
+    moving: &TriangleMesh,
+    fixed: &TriangleMesh,
+    axis: [f64; 3],
+    mut clear_mm: f64,
+    mut clash_mm: f64,
+    precision_mm: f64,
+    cancel: &CancelToken,
+) -> SimResult<BisectResult> {
+    cancel.check()?;
+    let axis = kinematics::unit(axis, "slider axis")?;
+    let precision_mm = units::require_positive("precision_mm", precision_mm)?;
+    clear_mm = units::require_finite("clear_mm", clear_mm)?;
+    clash_mm = units::require_finite("clash_mm", clash_mm)?;
+    let at = |x: f64| {
+        clearance_cancellable(
+            &moving.translated(kinematics::scale3(axis, x)),
+            fixed,
+            cancel,
+        )
+    };
+    let c0 = at(clear_mm)?;
+    let c1 = at(clash_mm)?;
+    if c0.clash == c1.clash {
+        return Err(SimError::new(
+            "slider bisection needs one clear sample and one clashing sample",
+        ));
+    }
+    if c0.clash {
+        std::mem::swap(&mut clear_mm, &mut clash_mm);
+    }
+    let mut lo = clear_mm.min(clash_mm);
+    let mut hi = clear_mm.max(clash_mm);
+    let lo_is_clear = !at(lo)?.clash;
+    let mut iterations = 0u32;
+    while hi - lo > precision_mm && iterations < 64 {
+        cancel.check()?;
+        let mid = 0.5 * (lo + hi);
+        let mid_clear = !at(mid)?.clash;
+        if mid_clear == lo_is_clear {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        iterations += 1;
+    }
+    let value = 0.5 * (lo + hi);
+    let final_hit = at(value)?;
+    Ok(BisectResult {
+        value: nzero(value),
+        precision: precision_mm,
+        clearance_at_value_mm: final_hit.distance_mm,
+        iterations,
+        clash: final_hit.clash,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoupledKind {
+    RotToTrans,
+    RotToRot,
+    TransToTrans,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CoupledBisectResult {
+    pub driver_value: f64,
+    pub driven_value: f64,
+    pub kind: CoupledKind,
+    pub ratio: f64,
+    pub precision: f64,
+    pub clearance_at_value_mm: f64,
+    pub iterations: u32,
+    pub clash: bool,
+}
+
+fn apply_coupled(
+    moving: &TriangleMesh,
+    kind: CoupledKind,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    driven_origin: [f64; 3],
+    driven_axis: [f64; 3],
+    ratio: f64,
+    driver: f64,
+) -> SimResult<TriangleMesh> {
+    match kind {
+        CoupledKind::RotToTrans => {
+            let rotated = moving.rotated_about(origin, axis, driver)?;
+            let travel = ratio * driver;
+            Ok(rotated.translated(kinematics::scale3(driven_axis, travel)))
+        }
+        CoupledKind::RotToRot => {
+            let _ = (origin, axis);
+            moving.rotated_about(driven_origin, driven_axis, ratio * driver)
+        }
+        CoupledKind::TransToTrans => {
+            let moved = moving.translated(kinematics::scale3(axis, driver));
+            Ok(moved.translated(kinematics::scale3(driven_axis, ratio * driver)))
+        }
+    }
+}
+
+/// Coupled rigid sweep. Driver units are degrees for rotation kinds and mm for translation.
+pub fn bisect_coupled(
+    moving: &TriangleMesh,
+    fixed: &TriangleMesh,
+    kind: CoupledKind,
+    origin_mm: [f64; 3],
+    axis: [f64; 3],
+    driven_origin_mm: [f64; 3],
+    driven_axis: [f64; 3],
+    ratio: f64,
+    clear: f64,
+    clash: f64,
+    precision: f64,
+) -> SimResult<CoupledBisectResult> {
+    bisect_coupled_cancellable(
+        moving,
+        fixed,
+        kind,
+        origin_mm,
+        axis,
+        driven_origin_mm,
+        driven_axis,
+        ratio,
+        clear,
+        clash,
+        precision,
+        CancelToken::never(),
+    )
+}
+
+pub fn bisect_coupled_cancellable(
+    moving: &TriangleMesh,
+    fixed: &TriangleMesh,
+    kind: CoupledKind,
+    origin_mm: [f64; 3],
+    axis: [f64; 3],
+    driven_origin_mm: [f64; 3],
+    driven_axis: [f64; 3],
+    ratio: f64,
+    mut clear: f64,
+    mut clash: f64,
+    precision: f64,
+    cancel: &CancelToken,
+) -> SimResult<CoupledBisectResult> {
+    cancel.check()?;
+    let axis = kinematics::unit(axis, "coupled driver axis")?;
+    let driven_axis = kinematics::unit(driven_axis, "coupled driven axis")?;
+    let ratio = units::require_finite("ratio", ratio)?;
+    let precision = units::require_positive("precision", precision)?;
+    clear = units::require_finite("clear", clear)?;
+    clash = units::require_finite("clash", clash)?;
+    for (i, c) in origin_mm.iter().enumerate() {
+        units::require_finite(&format!("origin_mm[{i}]"), *c)?;
+    }
+    for (i, c) in driven_origin_mm.iter().enumerate() {
+        units::require_finite(&format!("driven_origin_mm[{i}]"), *c)?;
+    }
+    let at = |driver: f64| {
+        let posed = apply_coupled(
+            moving,
+            kind,
+            origin_mm,
+            axis,
+            driven_origin_mm,
+            driven_axis,
+            ratio,
+            driver,
+        )?;
+        clearance_cancellable(&posed, fixed, cancel)
+    };
+    let c0 = at(clear)?;
+    let c1 = at(clash)?;
+    if c0.clash == c1.clash {
+        return Err(SimError::new(
+            "coupled bisection needs one clear sample and one clashing sample",
+        ));
+    }
+    if c0.clash {
+        std::mem::swap(&mut clear, &mut clash);
+    }
+    let mut lo = clear.min(clash);
+    let mut hi = clear.max(clash);
+    let lo_is_clear = !at(lo)?.clash;
+    let mut iterations = 0u32;
+    while hi - lo > precision && iterations < 64 {
+        cancel.check()?;
+        let mid = 0.5 * (lo + hi);
+        let mid_clear = !at(mid)?.clash;
+        if mid_clear == lo_is_clear {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        iterations += 1;
+    }
+    let driver_value = 0.5 * (lo + hi);
+    let driven_value = match kind {
+        CoupledKind::RotToTrans | CoupledKind::TransToTrans | CoupledKind::RotToRot => {
+            ratio * driver_value
+        }
+    };
+    let final_hit = at(driver_value)?;
+    Ok(CoupledBisectResult {
+        driver_value: nzero(driver_value),
+        driven_value: nzero(driven_value),
+        kind,
+        ratio: nzero(ratio),
+        precision,
         clearance_at_value_mm: final_hit.distance_mm,
         iterations,
         clash: final_hit.clash,
@@ -1043,5 +1714,331 @@ mod tests {
             }
             Err(err) => assert!(err.canceled, "{}", err.message),
         }
+    }
+
+    #[test]
+    fn clearance_detail_reports_closest_points_and_triangles() {
+        let a = TriangleMesh::new(
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            vec![[0, 1, 2]],
+            vec![7],
+        )
+        .unwrap();
+        let b = TriangleMesh::new(
+            vec![[0.0, 0.0, 1.5], [1.0, 0.0, 1.5], [0.0, 1.0, 1.5]],
+            vec![[0, 1, 2]],
+            vec![9],
+        )
+        .unwrap();
+        let hit = clearance_detail(&a, &b).unwrap();
+        assert!(!hit.clash);
+        assert!((hit.distance_mm - 1.5).abs() < 1e-9);
+        assert_eq!(hit.tri_a, 0);
+        assert_eq!(hit.tri_b, 0);
+        assert!(hit.clashing_pairs.is_empty());
+        assert!((hit.point_a_mm[2] - 0.0).abs() < 1e-9);
+        assert!((hit.point_b_mm[2] - 1.5).abs() < 1e-9);
+        let again = clearance_detail(&a, &b).unwrap();
+        assert_eq!(hit, again);
+    }
+
+    #[test]
+    fn clearance_detail_lists_penetrating_pairs_in_order() {
+        let a = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let b = box_mesh([5.0, 5.0, 5.0], [15.0, 15.0, 15.0]).unwrap();
+        let hit = clearance_detail(&a, &b).unwrap();
+        assert!(hit.clash);
+        assert!(!hit.clashing_pairs.is_empty());
+        let mut sorted = hit.clashing_pairs.clone();
+        sorted.sort_unstable();
+        assert_eq!(hit.clashing_pairs, sorted);
+        assert!(hit.tri_a < a.triangles.len() as u32);
+        assert!(hit.tri_b < b.triangles.len() as u32);
+    }
+
+    #[test]
+    fn touching_boxes_are_coincident_not_penetrating() {
+        let a = box_mesh([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let b = box_mesh([10.0, 0.0, 0.0], [20.0, 10.0, 10.0]).unwrap();
+        let detail = clearance_detail(&a, &b).unwrap();
+        assert!(detail.clash);
+        let bodies = vec![
+            BatchBody {
+                id: "a".into(),
+                vertices_mm: a.vertices_mm.clone(),
+                triangles: a.triangles.clone(),
+                face_tags: Vec::new(),
+                matrix: None,
+                rotation: None,
+                translation_mm: None,
+            },
+            BatchBody {
+                id: "b".into(),
+                vertices_mm: b.vertices_mm.clone(),
+                triangles: b.triangles.clone(),
+                face_tags: Vec::new(),
+                matrix: None,
+                rotation: None,
+                translation_mm: None,
+            },
+        ];
+        let batch = batch_clearance(&bodies, 0.2, 0.0).unwrap();
+        assert_eq!(batch.pairs[0].class, "coincident");
+    }
+
+    fn batch_box(id: &str, min: [f64; 3], max: [f64; 3], translation: Option<[f64; 3]>) -> BatchBody {
+        let mesh = box_mesh(min, max).unwrap();
+        BatchBody {
+            id: id.into(),
+            vertices_mm: mesh.vertices_mm,
+            triangles: mesh.triangles,
+            face_tags: Vec::new(),
+            matrix: None,
+            rotation: None,
+            translation_mm: translation,
+        }
+    }
+
+    #[test]
+    fn batch_clearance_covers_four_classes_and_ignore() {
+        let clash = batch_clearance(
+            &[
+                batch_box("a", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], None),
+                batch_box("b", [5.0, 5.0, 5.0], [15.0, 15.0, 15.0], None),
+            ],
+            0.25,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(clash.pairs[0].class, "clash");
+
+        let coincident = batch_clearance(
+            &[
+                batch_box("a", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], None),
+                batch_box("b", [10.0, 0.0, 0.0], [20.0, 10.0, 10.0], None),
+            ],
+            0.25,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(coincident.pairs[0].class, "coincident");
+
+        let fit = batch_clearance(
+            &[
+                batch_box("a", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], None),
+                batch_box("b", [10.1, 0.0, 0.0], [20.0, 10.0, 10.0], None),
+            ],
+            0.25,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(fit.pairs[0].class, "fit");
+        assert!((fit.pairs[0].distance_mm - 0.1).abs() < 1e-8);
+
+        let clear = batch_clearance(
+            &[
+                batch_box("a", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], None),
+                batch_box("b", [12.0, 0.0, 0.0], [22.0, 10.0, 10.0], None),
+            ],
+            0.25,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(clear.pairs[0].class, "clear");
+        assert!((clear.pairs[0].distance_mm - 2.0).abs() < 1e-8);
+
+        let ignored = batch_clearance(
+            &[
+                batch_box("big", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], None),
+                batch_box("tiny", [20.0, 0.0, 0.0], [20.4, 0.4, 0.4], None),
+            ],
+            0.25,
+            1.0,
+        )
+        .unwrap();
+        assert!(ignored.pairs.is_empty());
+        assert_eq!(
+            ignored.ignored_pairs,
+            vec![["big".to_string(), "tiny".to_string()]]
+        );
+    }
+
+    #[test]
+    fn batch_clearance_applies_rigid_translation() {
+        let bodies = vec![
+            batch_box("a", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], None),
+            batch_box("b", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0], Some([12.0, 0.0, 0.0])),
+        ];
+        let batch = batch_clearance(&bodies, 0.25, 0.0).unwrap();
+        assert_eq!(batch.pairs[0].class, "clear");
+        assert!((batch.pairs[0].distance_mm - 2.0).abs() < 1e-8);
+        assert_eq!(batch.pairs[0].body_a, "a");
+        assert_eq!(batch.pairs[0].body_b, "b");
+    }
+
+    #[test]
+    fn slider_along_y_hits_wall() {
+        let block = box_mesh([-5.0, 0.0, -5.0], [5.0, 10.0, 5.0]).unwrap();
+        let wall = box_mesh([-5.0, 50.0, -5.0], [5.0, 60.0, 5.0]).unwrap();
+        let hit = bisect_slider_along(&block, &wall, [0.0, 1.0, 0.0], 0.0, 50.0, 0.001).unwrap();
+        assert!((hit.value - 40.0).abs() <= 0.001, "travel {}", hit.value);
+        let along_x = bisect_slider(
+            &box_mesh([0.0, -5.0, -5.0], [10.0, 5.0, 5.0]).unwrap(),
+            &box_mesh([50.0, -5.0, -5.0], [60.0, 5.0, 5.0]).unwrap(),
+            0.0,
+            50.0,
+            0.001,
+        )
+        .unwrap();
+        let along_axis = bisect_slider_along(
+            &box_mesh([0.0, -5.0, -5.0], [10.0, 5.0, 5.0]).unwrap(),
+            &box_mesh([50.0, -5.0, -5.0], [60.0, 5.0, 5.0]).unwrap(),
+            [1.0, 0.0, 0.0],
+            0.0,
+            50.0,
+            0.001,
+        )
+        .unwrap();
+        assert_eq!(along_x.value.to_bits(), along_axis.value.to_bits());
+    }
+
+    #[test]
+    fn coupled_helical_and_gear_bisection() {
+        // Helix: rotate about Z and advance along Z with lead 36 mm/rev = 0.1 mm/deg.
+        // A 10 mm cube starts at z=0..10. Wall occupies z=20..30. Contact at 10 mm travel → 100°.
+        let block = box_mesh([-2.0, -2.0, 0.0], [2.0, 2.0, 10.0]).unwrap();
+        let wall = box_mesh([-5.0, -5.0, 20.0], [5.0, 5.0, 30.0]).unwrap();
+        let helical = bisect_coupled(
+            &block,
+            &wall,
+            CoupledKind::RotToTrans,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.1,
+            0.0,
+            150.0,
+            0.01,
+        )
+        .unwrap();
+        assert!(
+            (helical.driver_value - 100.0).abs() <= 0.01,
+            "helical angle {}",
+            helical.driver_value
+        );
+        assert!((helical.driven_value - 10.0).abs() <= 1e-3);
+
+        let flap = flap_triangle(100.0).unwrap();
+        let stop = box_mesh([70.0, 50.0, -10.0], [95.0, 70.0, 10.0]).unwrap();
+        let gear = bisect_coupled(
+            &flap,
+            &stop,
+            CoupledKind::RotToRot,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            45.0,
+            0.01,
+        )
+        .unwrap();
+        assert!((gear.driver_value - 30.0).abs() <= 0.01, "gear {}", gear.driver_value);
+
+        let slider = box_mesh([0.0, -5.0, -5.0], [10.0, 5.0, 5.0]).unwrap();
+        let stop_x = box_mesh([50.0, -5.0, -5.0], [60.0, 5.0, 5.0]).unwrap();
+        let rack = bisect_coupled(
+            &slider,
+            &stop_x,
+            CoupledKind::TransToTrans,
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            0.0,
+            50.0,
+            0.001,
+        )
+        .unwrap();
+        assert!((rack.driver_value - 40.0).abs() <= 0.001, "rack {}", rack.driver_value);
+    }
+
+    #[test]
+    fn batch_slider_and_coupled_cancel_mid_solve() {
+        let inner = cylinder_shell(10.0, 0.0, 20.0, 48, 8).unwrap();
+        let outer = cylinder_shell(12.0, 0.0, 20.0, 48, 8).unwrap();
+        let bodies = vec![
+            BatchBody {
+                id: "inner".into(),
+                vertices_mm: inner.vertices_mm,
+                triangles: inner.triangles,
+                face_tags: Vec::new(),
+                matrix: None,
+                rotation: None,
+                translation_mm: None,
+            },
+            BatchBody {
+                id: "outer".into(),
+                vertices_mm: outer.vertices_mm,
+                triangles: outer.triangles,
+                face_tags: Vec::new(),
+                matrix: None,
+                rotation: None,
+                translation_mm: None,
+            },
+        ];
+        let token = CancelToken::cancel_after_checks(8);
+        let err = batch_clearance_cancellable(&bodies, 0.1, 0.0, &token).unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+
+        let block = box_mesh([0.0, -5.0, -5.0], [10.0, 5.0, 5.0]).unwrap();
+        let wall = box_mesh([50.0, -5.0, -5.0], [60.0, 5.0, 5.0]).unwrap();
+        let token = CancelToken::cancel_after_checks(12);
+        let err = bisect_slider_along_cancellable(
+            &block,
+            &wall,
+            [1.0, 0.0, 0.0],
+            0.0,
+            50.0,
+            0.001,
+            &token,
+        )
+        .unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+
+        let flap = flap_triangle(100.0).unwrap();
+        let stop = box_mesh([70.0, 50.0, -10.0], [95.0, 70.0, 10.0]).unwrap();
+        let token = CancelToken::cancel_after_checks(12);
+        let err = bisect_coupled_cancellable(
+            &flap,
+            &stop,
+            CoupledKind::RotToRot,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            45.0,
+            0.01,
+            &token,
+        )
+        .unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+    }
+
+    #[test]
+    fn batch_rejects_duplicate_ids_and_bad_matrix() {
+        let a = batch_box("a", [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], None);
+        let err = batch_clearance(&[a.clone(), a], 0.1, 0.0).unwrap_err();
+        assert!(err.message.contains("duplicated"));
+        let mut bad = identity_matrix();
+        bad[0][0] = 2.0;
+        let mesh = box_mesh([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let err = mesh.transformed_matrix(bad).unwrap_err();
+        assert!(err.message.contains("unit length") || err.message.contains("determinant"));
     }
 }

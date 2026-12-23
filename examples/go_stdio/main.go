@@ -183,7 +183,58 @@ func main() {
 	}
 	fmt.Printf("custom_petg_mpa %.6f\n", eCustom)
 
-	call(6, "shutdown", nil)
+	if version["result"] != "0.3.0" {
+		fatal(fmt.Errorf("expected version 0.3.0, got %v", version["result"]))
+	}
+
+	detail := call(6, "clearance_detail", map[string]any{
+		"vertices_a":  [][]float64{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}},
+		"triangles_a": [][]int{{0, 1, 2}},
+		"vertices_b":  [][]float64{{0, 0, 1.5}, {1, 0, 1.5}, {0, 1, 1.5}},
+		"triangles_b": [][]int{{0, 1, 2}},
+	})
+	detailResult := detail["result"].(map[string]any)
+	distance, _ := detailResult["distance_mm"].(float64)
+	if distance < 1.499 || distance > 1.501 {
+		fatal(fmt.Errorf("clearance_detail distance %v", detailResult["distance_mm"]))
+	}
+	fmt.Printf("clearance_detail_mm %.6f\n", distance)
+
+	assembly := map[string]any{
+		"schema_version": "1.0.0",
+		"study_type":     "assembly",
+		"bodies": []map[string]any{
+			{"id": "ground", "fixed": true},
+			{"id": "screw", "fixed": false},
+			{"id": "nut", "fixed": false},
+		},
+		"joints": []map[string]any{
+			{"id": "spin", "parent": "ground", "child": "screw", "joint": map[string]any{
+				"type": "revolute", "origin_mm": []float64{0, 0, 0}, "axis": []float64{0, 0, 1},
+				"angle_deg": 360.0, "min_deg": -3600.0, "max_deg": 3600.0,
+			}},
+			{"id": "travel", "parent": "ground", "child": "nut", "joint": map[string]any{
+				"type": "slider", "origin_mm": []float64{0, 0, 0}, "axis": []float64{1, 0, 0},
+				"displacement_mm": 0.0, "min_mm": -100.0, "max_mm": 100.0,
+			}},
+		},
+		"couplers": []map[string]any{
+			{"id": "lead", "driver": "spin", "driven": "travel", "ratio": 5.0 / 360.0, "kind": "rot_to_trans"},
+		},
+	}
+	assemblyRan := call(7, "run", assembly)
+	assemblyResult := assemblyRan["result"].(map[string]any)
+	if assemblyResult["status"] == "error" {
+		fatal(fmt.Errorf("assembly status %v messages %v", assemblyResult["status"], assemblyResult["messages"]))
+	}
+	couplers := assemblyResult["result"].(map[string]any)["couplers"].([]any)
+	driven := couplers[0].(map[string]any)["driven_value"].(float64)
+	if driven < 4.999 || driven > 5.001 {
+		fatal(fmt.Errorf("lead screw travel %v", driven))
+	}
+	fmt.Printf("lead_screw_mm %.6f\n", driven)
+
+	call(8, "shutdown", nil)
 	if err := cmd.Wait(); err != nil {
 		fatal(err)
 	}
