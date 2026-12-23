@@ -8,7 +8,7 @@
   "properties": {
     "schema_version": { "const": "1.0.0" },
     "study_type": { "type": "string" },
-    "status": { "enum": ["ok", "limit_reached", "clash", "clash+limit_reached", "error"] },
+    "status": { "enum": ["ok", "limit_reached", "clash", "clash+limit_reached", "under_constrained", "error"] },
     "limit_reached": { "type": "boolean" },
     "clash": { "type": "boolean" },
     "messages": { "type": "array", "items": { "type": "string" } },

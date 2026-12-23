@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "simcore"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde_json",
  "simcore",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-ffi"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cbindgen",
  "serde_json",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "simcore-wasm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde_json",
  "simcore",

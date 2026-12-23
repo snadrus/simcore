@@ -2,9 +2,9 @@
 
 //! Versioned study documents. Every path returns a JSON envelope.
 //!
-//! `status` is `ok`, `limit_reached`, `clash`, `clash+limit_reached`, or
-//! `error`. A joint limit is never reported as a clash. Pair clearance is
-//! never reported as a limit.
+//! `status` is `ok`, `limit_reached`, `clash`, `clash+limit_reached`,
+//! `under_constrained`, or `error`. A joint limit is never reported as a
+//! clash. Pair clearance is never reported as a limit.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,10 +14,11 @@ use crate::cancel::CancelToken;
 use crate::collision::{self, BatchBody, CoupledKind, TriangleMesh};
 use crate::error::{SimError, SimResult};
 use crate::fea::{
-    self, altintas_milling, bending_stress_mpa, cantilever_deflection, circular_section,
-    compare_lame, identity_rot, kienzle_turning, lame_stress, parse_rot, require_phi,
-    stiffness_isotropic, stress_at_point, transverse_iso, world_stiffness, ElementOrder,
-    SolverKind, TransverseIso, DEFAULT_INFILL_EXPONENT,
+    self, altintas_milling, apply_fixtures, apply_loads, bending_stress_mpa, cantilever_deflection,
+    circular_section, compare_lame, failure_summary, identity_rot, kienzle_turning, lame_stress,
+    parse_rot, require_phi, rigid_mode_report, stiffness_isotropic, stress_at_point,
+    transverse_iso, world_stiffness, ElementOrder, FixtureSpec, LoadSpec, SolverKind, StrengthSet,
+    TransverseIso, DEFAULT_INFILL_EXPONENT,
 };
 use crate::jsonutil::{self, to_canonical};
 use crate::kinematics::{self, LinkInput};
@@ -123,6 +124,33 @@ fn status_name(limit_reached: bool, clash: bool) -> &'static str {
         (true, false) => "limit_reached",
         (false, true) => "clash",
         (true, true) => "clash+limit_reached",
+    }
+}
+
+fn under_constrained_envelope(messages: Vec<String>, report: fea::RigidModeReport) -> Value {
+    json!({
+        "clash": false,
+        "limit_reached": false,
+        "messages": messages,
+        "result": {
+            "diagnostic": report,
+            "kind": "under_constrained",
+        },
+        "schema_version": SCHEMA_VERSION,
+        "status": "under_constrained",
+        "study_type": "static_structural",
+    })
+}
+
+fn strength_from_material(mat: &Material, yield_mpa: f64) -> StrengthSet {
+    if let Some(aniso) = &mat.print_anisotropy {
+        let xy = aniso
+            .sigma_t_xy_mpa
+            .unwrap_or(aniso.xy_tensile_strength_mpa);
+        let z = aniso.sigma_t_z_mpa.unwrap_or(aniso.z_tensile_strength_mpa);
+        StrengthSet::transversely_isotropic(xy, z, yield_mpa)
+    } else {
+        StrengthSet::isotropic(yield_mpa)
     }
 }
 
@@ -695,6 +723,10 @@ enum StructuralModel {
         constraints: Vec<ConstraintSpec>,
         forces_n: Vec<[f64; 3]>,
         #[serde(default)]
+        fixtures: Vec<FixtureSpec>,
+        #[serde(default)]
+        loads: Vec<LoadSpec>,
+        #[serde(default)]
         element_infill: Vec<f64>,
         #[serde(default)]
         element_materials: Vec<Value>,
@@ -766,6 +798,10 @@ struct StructuralStudy {
     element_regions: Vec<String>,
     #[serde(default)]
     regions: std::collections::BTreeMap<String, RegionSpec>,
+    #[serde(default)]
+    fixtures: Vec<FixtureSpec>,
+    #[serde(default)]
+    loads: Vec<LoadSpec>,
     model: StructuralModel,
 }
 
@@ -1163,8 +1199,32 @@ fn run_structural(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
             t10,
             constraints,
             forces_n,
+            fixtures,
+            loads: _,
             ..
         } => {
+            if forces_n.len() != nodes_mm.len() {
+                return Err(SimError::new("forces_n must have one vector per node"));
+            }
+            let existing: Vec<fea::Constraint> = constraints
+                .iter()
+                .map(|c| fea::Constraint {
+                    node: c.node,
+                    dof: c.dof,
+                    value_mm: c.value_mm,
+                })
+                .collect();
+            let mesh_fixtures = if fixtures.is_empty() {
+                study.fixtures.as_slice()
+            } else {
+                if !study.fixtures.is_empty() {
+                    return Err(SimError::new(
+                        "fixtures is set on both the study and the mesh model",
+                    ));
+                }
+                fixtures.as_slice()
+            };
+            let applied = apply_fixtures(nodes_mm, t4, t10, mesh_fixtures, &existing)?;
             let problem = fea::FeaProblem {
                 nodes_mm: nodes_mm.clone(),
                 t4: t4.clone(),
@@ -1172,21 +1232,22 @@ fn run_structural(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
                 youngs_modulus_mpa: props.youngs_modulus_mpa,
                 poissons_ratio: props.poissons_ratio,
                 yield_strength_mpa: props.yield_strength_mpa,
-                constraints: constraints
-                    .iter()
-                    .map(|c| fea::Constraint {
-                        node: c.node,
-                        dof: c.dof,
-                        value_mm: c.value_mm,
-                    })
-                    .collect(),
+                constraints: applied.constraints,
                 forces_n: forces_n.clone(),
                 solver,
                 element_d: None,
+                nodal_rotation: applied.nodal_rotation,
             };
             (problem, None)
         }
     };
+    if !matches!(study.model, StructuralModel::Mesh { .. })
+        && (!study.fixtures.is_empty() || !study.loads.is_empty())
+    {
+        return Err(SimError::new(
+            "fixtures and loads are supported on static_structural mesh models",
+        ));
+    }
     let (mut problem, beam_dims) = problem;
     let fields = resolved_element_fields(&study)?;
     let n_elem = problem.t4.len() + problem.t10.len();
@@ -1206,7 +1267,55 @@ fn run_structural(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
     } else {
         None
     };
-    let solved = fea::solve_fea_cancellable(&problem, cancel)?;
+    let load_specs: &[LoadSpec] = match &study.model {
+        StructuralModel::Mesh { loads, .. } => {
+            if loads.is_empty() {
+                study.loads.as_slice()
+            } else {
+                if !study.loads.is_empty() {
+                    return Err(SimError::new(
+                        "loads is set on both the study and the mesh model",
+                    ));
+                }
+                loads.as_slice()
+            }
+        }
+        _ => &[],
+    };
+    if !load_specs.is_empty() {
+        let densities = if let Some(plan) = &plan {
+            plan.densities.clone()
+        } else {
+            vec![mat.density_g_cm3; n_elem]
+        };
+        apply_loads(
+            &problem.nodes_mm,
+            &problem.t4,
+            &problem.t10,
+            load_specs,
+            &densities,
+            &mut problem.forces_n,
+        )?;
+    }
+    if let Some(report) = rigid_mode_report(&problem)? {
+        messages.push(report.message.clone());
+        return Ok(under_constrained_envelope(messages, report));
+    }
+    let solved = match fea::solve_fea_cancellable(&problem, cancel) {
+        Ok(solved) => solved,
+        Err(err) if err.message.starts_with("under_constrained") => {
+            messages.push(err.message.clone());
+            let report = rigid_mode_report(&problem)?.unwrap_or(fea::RigidModeReport {
+                kind: "under_constrained".into(),
+                message: err.message,
+                independent_constraints: 0,
+                unconstrained_modes: vec!["tx".into(), "ty".into(), "tz".into(), "rx".into(), "ry".into(), "rz".into()],
+                components: Vec::new(),
+            });
+            return Ok(under_constrained_envelope(messages, report));
+        }
+        Err(err) => return Err(err),
+    };
 
     if let Some((length, width, height, load)) = beam_dims {
         if plan.as_ref().is_none_or(|p| !p.use_ti) {
@@ -1313,7 +1422,40 @@ fn run_structural(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
         "solver": solved.solver.name(),
         "youngs_modulus_mpa": props.youngs_modulus_mpa,
         "yield_strength_mpa": props.yield_strength_mpa,
+        "nodal_stress_mpa": solved.nodal_stress_mpa,
+        "nodal_stress_order": ["sxx", "syy", "szz", "syz", "sxz", "sxy"],
+        "nodal_stress_summary": solved.nodal_stress_summary,
+        "vm_mpa": solved.vm_mpa,
+        "vm_p99_mpa": solved.vm_p99_mpa,
+        "sigma_1_mpa": solved.sigma_1_mpa,
+        "sigma_2_mpa": solved.sigma_2_mpa,
+        "sigma_3_mpa": solved.sigma_3_mpa,
+        "max_engineering_strain": solved.max_engineering_strain,
+        "linear_validity_warning": solved.linear_validity.linear_validity_warning,
+        "linear_validity": solved.linear_validity,
     });
+    if solved.linear_validity.linear_validity_warning {
+        if let Some(message) = &solved.linear_validity.message {
+            messages.push(message.clone());
+        }
+    }
+    let rot = plan.as_ref().map(|p| p.rot).unwrap_or_else(identity_rot);
+    let strength = strength_from_material(&mat, props.yield_strength_mpa);
+    let world_voigt: Vec<[f64; 6]> = solved
+        .nodal_stress_mpa
+        .iter()
+        .map(|s| fea::result_to_voigt(*s))
+        .collect();
+    let (failure, sigma_zz_prime, _) = failure_summary(&world_voigt, rot, &strength, solved.vm_mpa);
+    result["print_rot"] = json!(rot);
+    result["sigma_zz_prime_mpa"] = json!(sigma_zz_prime);
+    result["fs_vm"] = json!(failure.fs_vm);
+    result["fs_layer"] = json!(failure.fs_layer);
+    result["tsai_hill_index"] = json!(failure.tsai_hill_index);
+    result["tsai_hill_fs"] = json!(failure.tsai_hill_fs);
+    result["max_sigma_zz_prime_mpa"] = json!(failure.max_sigma_zz_prime_mpa);
+    result["min_sigma_zz_prime_mpa"] = json!(failure.min_sigma_zz_prime_mpa);
+    result["failure"] = json!(failure);
     if let Some(plan) = plan {
         let youngs = if let Some(ti) = plan.ti {
             ti.e_xy_mpa

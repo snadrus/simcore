@@ -183,8 +183,8 @@ func main() {
 	}
 	fmt.Printf("custom_petg_mpa %.6f\n", eCustom)
 
-	if version["result"] != "0.4.0" {
-		fatal(fmt.Errorf("expected version 0.4.0, got %v", version["result"]))
+	if version["result"] != "0.5.0" {
+		fatal(fmt.Errorf("expected version 0.5.0, got %v", version["result"]))
 	}
 
 	detail := call(6, "clearance_detail", map[string]any{
@@ -265,7 +265,36 @@ func main() {
 	}
 	fmt.Printf("pa_cf_shell_core_mm %.6f\n", maxU)
 
-	call(9, "shutdown", nil)
+	v050 := map[string]any{
+		"schema_version": "1.0.0",
+		"study_type":     "static_structural",
+		"material_id":    "steel_1018",
+		"solver":         "sparse_pcg",
+		"model": map[string]any{
+			"kind":        "mesh",
+			"nodes_mm":    [][]float64{{0, 0, 0}, {10, 0, 0}, {0, 10, 0}, {0, 0, 10}},
+			"t4":          [][]int{{0, 1, 2, 3}},
+			"constraints": []any{},
+			"forces_n":    [][]float64{{0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}},
+			"fixtures":    []map[string]any{{"kind": "fixed", "nodes": []int{0, 1, 2}}},
+			"loads":       []map[string]any{{"kind": "gravity", "acceleration_mm_s2": []float64{0, 0, -9810}}},
+		},
+	}
+	v050Ran := call(9, "run", v050)
+	v050Result := v050Ran["result"].(map[string]any)
+	if v050Result["status"] != "ok" {
+		fatal(fmt.Errorf("v0.5 study status %v messages %v", v050Result["status"], v050Result["messages"]))
+	}
+	v050Body := v050Result["result"].(map[string]any)
+	if _, ok := v050Body["vm_p99_mpa"]; !ok {
+		fatal(fmt.Errorf("v0.5 result missing vm_p99_mpa"))
+	}
+	if _, ok := v050Body["tsai_hill_index"]; !ok {
+		fatal(fmt.Errorf("v0.5 result missing tsai_hill_index"))
+	}
+	fmt.Printf("v050_vm_p99 %.6f\n", v050Body["vm_p99_mpa"].(float64))
+
+	call(10, "shutdown", nil)
 	if err := cmd.Wait(); err != nil {
 		fatal(err)
 	}
