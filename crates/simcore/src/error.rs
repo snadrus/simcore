@@ -6,12 +6,21 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimError {
     pub message: String,
+    pub canceled: bool,
 }
 
 impl SimError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            canceled: false,
+        }
+    }
+
+    pub fn canceled() -> Self {
+        Self {
+            message: "canceled".into(),
+            canceled: true,
         }
     }
 }

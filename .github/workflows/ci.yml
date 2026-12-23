@@ -4,13 +4,51 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
-  verify:
+  rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.85.0
         with:
           targets: wasm32-unknown-unknown
-      - name: test, license audit, C++ smoke, wasm, CLI
-        run: bash scripts/verify.sh
+      - name: cargo test --workspace
+        run: cargo test --workspace
+      - name: wasm32 check
+        run: cargo check --target wasm32-unknown-unknown -p simcore-wasm
+      - name: license audit
+        run: python3 scripts/license_audit.py
+      - name: oracle table
+        run: cargo run -p simcore-cli --quiet -- oracles
+
+  cmake:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: configure cpp_smoke
+        run: cmake -S examples/cpp_smoke -B examples/cpp_smoke/build -DCMAKE_BUILD_TYPE=Release
+      - name: build cpp_smoke
+        run: cmake --build examples/cpp_smoke/build --config Release
+      - name: run cpp_smoke
+        shell: bash
+        run: |
+          if [[ -x examples/cpp_smoke/build/cpp_smoke ]]; then
+            ./examples/cpp_smoke/build/cpp_smoke
+          elif [[ -x examples/cpp_smoke/build/Release/cpp_smoke.exe ]]; then
+            ./examples/cpp_smoke/build/Release/cpp_smoke.exe
+          elif [[ -x examples/cpp_smoke/build/Release/cpp_smoke ]]; then
+            ./examples/cpp_smoke/build/Release/cpp_smoke
+          else
+            echo "cpp_smoke binary not found"
+            find examples/cpp_smoke/build -type f | head
+            exit 1
+          fi

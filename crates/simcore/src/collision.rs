@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cancel::CancelToken;
 use crate::error::{SimError, SimResult};
 use crate::kinematics::{self, Iso};
 use crate::units::{self, nzero};
@@ -189,14 +190,21 @@ struct Bvh {
     order: Vec<u32>,
 }
 
-fn build_bvh(mesh: &TriangleMesh) -> Bvh {
+fn build_bvh(mesh: &TriangleMesh, cancel: &CancelToken) -> SimResult<Bvh> {
     let n = mesh.triangles.len();
     let mut order: Vec<u32> = (0..n as u32).collect();
     let mut nodes: Vec<Node> = Vec::new();
     if n == 0 {
-        return Bvh { nodes, order };
+        return Ok(Bvh { nodes, order });
     }
-    fn rec(mesh: &TriangleMesh, order: &mut [u32], base: u32, nodes: &mut Vec<Node>) -> i32 {
+    fn rec(
+        mesh: &TriangleMesh,
+        order: &mut [u32],
+        base: u32,
+        nodes: &mut Vec<Node>,
+        cancel: &CancelToken,
+    ) -> SimResult<i32> {
+        cancel.check()?;
         let mut aabb: Option<Aabb> = None;
         for idx in order.iter() {
             let tri = triangle(mesh, *idx);
@@ -218,7 +226,7 @@ fn build_bvh(mesh: &TriangleMesh) -> Bvh {
             count: order.len() as u32,
         });
         if order.len() <= LEAF {
-            return id;
+            return Ok(id);
         }
         let ext = aabb.extent();
         let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
@@ -237,17 +245,17 @@ fn build_bvh(mesh: &TriangleMesh) -> Bvh {
         let left_same = centroid(mesh, order[0])[axis] == centroid(mesh, order[mid])[axis]
             && centroid(mesh, order[0])[axis] == centroid(mesh, order[order.len() - 1])[axis];
         if mid == 0 || left_same {
-            return id;
+            return Ok(id);
         }
-        let left = rec(mesh, &mut order[..mid], base, nodes);
-        let right = rec(mesh, &mut order[mid..], base + mid as u32, nodes);
+        let left = rec(mesh, &mut order[..mid], base, nodes, cancel)?;
+        let right = rec(mesh, &mut order[mid..], base + mid as u32, nodes, cancel)?;
         nodes[id as usize].left = left;
         nodes[id as usize].right = right;
         nodes[id as usize].count = 0;
-        id
+        Ok(id)
     }
-    rec(mesh, &mut order, 0, &mut nodes);
-    Bvh { nodes, order }
+    rec(mesh, &mut order, 0, &mut nodes, cancel)?;
+    Ok(Bvh { nodes, order })
 }
 
 fn triangle(mesh: &TriangleMesh, index: u32) -> [[f64; 3]; 3] {
@@ -277,8 +285,17 @@ struct Witness {
 }
 
 pub fn clearance(a: &TriangleMesh, b: &TriangleMesh) -> SimResult<Clearance> {
-    let ba = build_bvh(a);
-    let bb = build_bvh(b);
+    clearance_cancellable(a, b, CancelToken::never())
+}
+
+pub fn clearance_cancellable(
+    a: &TriangleMesh,
+    b: &TriangleMesh,
+    cancel: &CancelToken,
+) -> SimResult<Clearance> {
+    cancel.check()?;
+    let ba = build_bvh(a, cancel)?;
+    let bb = build_bvh(b, cancel)?;
     if ba.nodes.is_empty() || bb.nodes.is_empty() {
         return Err(SimError::new("cannot query an empty mesh"));
     }
@@ -289,7 +306,7 @@ pub fn clearance(a: &TriangleMesh, b: &TriangleMesh) -> SimResult<Clearance> {
         tag_a: 0,
         tag_b: 0,
     };
-    query(a, b, &ba, &bb, 0, 0, &mut best);
+    query(a, b, &ba, &bb, 0, 0, &mut best, cancel)?;
     if !best.distance.is_finite() {
         return Err(SimError::new("clearance query produced no witness"));
     }
@@ -316,11 +333,13 @@ fn query(
     ia: i32,
     ib: i32,
     best: &mut Witness,
-) {
+    cancel: &CancelToken,
+) -> SimResult<()> {
+    cancel.check()?;
     let na = &ba.nodes[ia as usize];
     let nb = &bb.nodes[ib as usize];
     if na.aabb.separation(nb.aabb) >= best.distance {
-        return;
+        return Ok(());
     }
     let a_leaf = na.left < 0;
     let b_leaf = nb.left < 0;
@@ -339,19 +358,20 @@ fn query(
                 }
             }
         }
-        return;
+        return Ok(());
     }
     let descend_a = !a_leaf && (b_leaf || na.aabb.extent_sum() >= nb.aabb.extent_sum());
     if descend_a {
         // Visit the nearer child first, tie-break by index, for pruning only.
         // The minimum itself does not depend on order; strict `<` keeps the
         // first witness in this fixed child order.
-        query(a, b, ba, bb, na.left, ib, best);
-        query(a, b, ba, bb, na.right, ib, best);
+        query(a, b, ba, bb, na.left, ib, best, cancel)?;
+        query(a, b, ba, bb, na.right, ib, best, cancel)?;
     } else {
-        query(a, b, ba, bb, ia, nb.left, best);
-        query(a, b, ba, bb, ia, nb.right, best);
+        query(a, b, ba, bb, ia, nb.left, best, cancel)?;
+        query(a, b, ba, bb, ia, nb.right, best, cancel)?;
     }
+    Ok(())
 }
 
 impl Aabb {
@@ -566,20 +586,45 @@ pub fn bisect_revolute(
     fixed_world: &TriangleMesh,
     origin_mm: [f64; 3],
     axis: [f64; 3],
+    clear_deg: f64,
+    clash_deg: f64,
+    precision_deg: f64,
+) -> SimResult<BisectResult> {
+    bisect_revolute_cancellable(
+        moving_local,
+        fixed_world,
+        origin_mm,
+        axis,
+        clear_deg,
+        clash_deg,
+        precision_deg,
+        CancelToken::never(),
+    )
+}
+
+pub fn bisect_revolute_cancellable(
+    moving_local: &TriangleMesh,
+    fixed_world: &TriangleMesh,
+    origin_mm: [f64; 3],
+    axis: [f64; 3],
     mut clear_deg: f64,
     mut clash_deg: f64,
     precision_deg: f64,
+    cancel: &CancelToken,
 ) -> SimResult<BisectResult> {
+    cancel.check()?;
     let precision_deg = units::require_positive("precision_deg", precision_deg)?;
     clear_deg = units::require_finite("clear_deg", clear_deg)?;
     clash_deg = units::require_finite("clash_deg", clash_deg)?;
-    let clear_hit = clearance(
+    let clear_hit = clearance_cancellable(
         &moving_local.rotated_about(origin_mm, axis, clear_deg)?,
         fixed_world,
+        cancel,
     )?;
-    let clash_hit = clearance(
+    let clash_hit = clearance_cancellable(
         &moving_local.rotated_about(origin_mm, axis, clash_deg)?,
         fixed_world,
+        cancel,
     )?;
     if clear_hit.clash == clash_hit.clash {
         return Err(SimError::new(
@@ -596,18 +641,21 @@ pub fn bisect_revolute(
     }
     let mut lo = clear_deg.min(clash_deg);
     let mut hi = clear_deg.max(clash_deg);
-    let lo_is_clear = clearance(
+    let lo_is_clear = clearance_cancellable(
         &moving_local.rotated_about(origin_mm, axis, lo)?,
         fixed_world,
+        cancel,
     )?
     .clash
         == false;
     let mut iterations = 0u32;
     while hi - lo > precision_deg && iterations < 64 {
+        cancel.check()?;
         let mid = 0.5 * (lo + hi);
-        let hit = clearance(
+        let hit = clearance_cancellable(
             &moving_local.rotated_about(origin_mm, axis, mid)?,
             fixed_world,
+            cancel,
         )?;
         let mid_clear = !hit.clash;
         if mid_clear == lo_is_clear {
@@ -618,9 +666,10 @@ pub fn bisect_revolute(
         iterations += 1;
     }
     let value = 0.5 * (lo + hi);
-    let final_hit = clearance(
+    let final_hit = clearance_cancellable(
         &moving_local.rotated_about(origin_mm, axis, value)?,
         fixed_world,
+        cancel,
     )?;
     Ok(BisectResult {
         value: nzero(value),
@@ -635,14 +684,33 @@ pub fn bisect_revolute(
 pub fn bisect_slider(
     moving: &TriangleMesh,
     fixed: &TriangleMesh,
+    clear_mm: f64,
+    clash_mm: f64,
+    precision_mm: f64,
+) -> SimResult<BisectResult> {
+    bisect_slider_cancellable(
+        moving,
+        fixed,
+        clear_mm,
+        clash_mm,
+        precision_mm,
+        CancelToken::never(),
+    )
+}
+
+pub fn bisect_slider_cancellable(
+    moving: &TriangleMesh,
+    fixed: &TriangleMesh,
     mut clear_mm: f64,
     mut clash_mm: f64,
     precision_mm: f64,
+    cancel: &CancelToken,
 ) -> SimResult<BisectResult> {
+    cancel.check()?;
     let precision_mm = units::require_positive("precision_mm", precision_mm)?;
     clear_mm = units::require_finite("clear_mm", clear_mm)?;
     clash_mm = units::require_finite("clash_mm", clash_mm)?;
-    let at = |x: f64| clearance(&moving.translated([x, 0.0, 0.0]), fixed);
+    let at = |x: f64| clearance_cancellable(&moving.translated([x, 0.0, 0.0]), fixed, cancel);
     let c0 = at(clear_mm)?;
     let c1 = at(clash_mm)?;
     if c0.clash == c1.clash {
@@ -658,6 +726,7 @@ pub fn bisect_slider(
     let lo_is_clear = !at(lo)?.clash;
     let mut iterations = 0u32;
     while hi - lo > precision_mm && iterations < 64 {
+        cancel.check()?;
         let mid = 0.5 * (lo + hi);
         let mid_clear = !at(mid)?.clash;
         if mid_clear == lo_is_clear {
@@ -899,5 +968,80 @@ mod tests {
         let wall = box_mesh([50.0, -5.0, -5.0], [60.0, 5.0, 5.0]).unwrap();
         let hit = bisect_slider(&block, &wall, 0.0, 50.0, 0.001).unwrap();
         assert!((hit.value - 40.0).abs() <= 0.001, "travel {}", hit.value);
+    }
+
+    fn dense_shells() -> (TriangleMesh, TriangleMesh) {
+        let inner = cylinder_shell(10.0, 0.0, 20.0, 48, 8).unwrap();
+        let outer = cylinder_shell(12.0, 0.0, 20.0, 48, 8).unwrap();
+        (inner, outer)
+    }
+
+    #[test]
+    fn clearance_cancels_during_bvh_traversal() {
+        let (inner, outer) = dense_shells();
+        let open = clearance_cancellable(&inner, &outer, CancelToken::never()).unwrap();
+        assert!(!open.clash);
+        // First check is the entry guard; later checks fire inside BVH build/query.
+        let token = CancelToken::cancel_after_checks(6);
+        let err = clearance_cancellable(&inner, &outer, &token).unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+        assert!(token.is_canceled());
+    }
+
+    #[test]
+    fn revolute_bisection_cancels_during_sweep() {
+        let flap = flap_triangle(100.0).unwrap();
+        let stop = box_mesh([70.0, 50.0, -10.0], [95.0, 70.0, 10.0]).unwrap();
+        let open = bisect_revolute_cancellable(
+            &flap,
+            &stop,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            45.0,
+            0.01,
+            CancelToken::never(),
+        )
+        .unwrap();
+        assert!((open.value - 30.0).abs() <= 0.01);
+
+        // Allow the entry check and the first clearance samples, then abort
+        // while the bracket is still shrinking.
+        let token = CancelToken::cancel_after_checks(12);
+        let err = bisect_revolute_cancellable(
+            &flap,
+            &stop,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            45.0,
+            0.01,
+            &token,
+        )
+        .unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+    }
+
+    #[test]
+    fn clearance_cancels_from_another_thread() {
+        let (inner, outer) = dense_shells();
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let worker =
+            std::thread::spawn(move || clearance_cancellable(&inner, &outer, &worker_token));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        token.cancel();
+        match worker.join().expect("clearance worker panicked") {
+            Ok(_) => {
+                // The query finished before the cancel landed; a second run
+                // with a pre-set token must still abort cleanly.
+                let again = CancelToken::new();
+                again.cancel();
+                let (inner, outer) = dense_shells();
+                let err = clearance_cancellable(&inner, &outer, &again).unwrap_err();
+                assert!(err.canceled);
+            }
+            Err(err) => assert!(err.canceled, "{}", err.message),
+        }
     }
 }

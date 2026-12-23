@@ -4,11 +4,21 @@
   "title": "Static linear-elastic study",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "study_type", "material_id", "model"],
+  "required": ["schema_version", "study_type", "model"],
+  "anyOf": [
+    { "required": ["material_id"] },
+    { "required": ["material"] }
+  ],
   "properties": {
     "schema_version": { "const": "1.0.0" },
     "study_type": { "const": "static_structural" },
     "material_id": { "type": "string", "minLength": 1 },
+    "material": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "$ref": "material.schema.json" }
+      ]
+    },
     "build_direction": { "enum": ["xy", "z"] },
     "solver": { "enum": ["skyline_ldlt", "pcg_jacobi", "pcg_ssor"] },
     "materials": { "type": "array", "items": { "$ref": "material.schema.json" } },

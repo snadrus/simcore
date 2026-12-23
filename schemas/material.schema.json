@@ -19,7 +19,7 @@
   ],
   "properties": {
     "schema_version": { "const": "1.0.0" },
-    "id": { "type": "string", "minLength": 1 },
+    "id": { "type": "string", "minLength": 1, "pattern": "^[a-z0-9_]+$" },
     "name": { "type": "string", "minLength": 1 },
     "category": { "enum": ["polymer", "metal"] },
     "standard": { "type": "string" },
@@ -33,22 +33,43 @@
     "print_anisotropy": {
       "type": ["object", "null"],
       "additionalProperties": false,
-      "required": [
-        "stiffness_z_over_xy",
-        "strength_z_over_xy",
-        "xy_youngs_modulus_mpa",
-        "z_youngs_modulus_mpa",
-        "xy_tensile_strength_mpa",
-        "z_tensile_strength_mpa"
-      ],
       "properties": {
         "stiffness_z_over_xy": { "type": "number", "exclusiveMinimum": 0 },
         "strength_z_over_xy": { "type": "number", "exclusiveMinimum": 0 },
         "xy_youngs_modulus_mpa": { "type": "number", "exclusiveMinimum": 0 },
         "z_youngs_modulus_mpa": { "type": "number", "exclusiveMinimum": 0 },
         "xy_tensile_strength_mpa": { "type": "number", "exclusiveMinimum": 0 },
-        "z_tensile_strength_mpa": { "type": "number", "exclusiveMinimum": 0 }
-      }
+        "z_tensile_strength_mpa": { "type": "number", "exclusiveMinimum": 0 },
+        "e_xy_mpa": { "type": "number", "exclusiveMinimum": 0 },
+        "e_z_mpa": { "type": "number", "exclusiveMinimum": 0 },
+        "sigma_t_xy_mpa": { "type": "number", "exclusiveMinimum": 0 },
+        "sigma_t_z_mpa": { "type": "number", "exclusiveMinimum": 0 },
+        "elongation_pct": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "hdt_045_c": { "type": ["number", "null"] },
+        "hdt_18_c": { "type": ["number", "null"] },
+        "source": { "type": ["string", "null"] },
+        "nu_assumed": { "type": ["number", "null"], "exclusiveMinimum": -1, "exclusiveMaximum": 0.5 }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "e_xy_mpa",
+            "e_z_mpa",
+            "sigma_t_xy_mpa",
+            "sigma_t_z_mpa"
+          ]
+        },
+        {
+          "required": [
+            "stiffness_z_over_xy",
+            "strength_z_over_xy",
+            "xy_youngs_modulus_mpa",
+            "z_youngs_modulus_mpa",
+            "xy_tensile_strength_mpa",
+            "z_tensile_strength_mpa"
+          ]
+        }
+      ]
     },
     "cnc_cutting": {
       "type": ["object", "null"],

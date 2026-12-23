@@ -8,6 +8,7 @@
 
 use serde::Serialize;
 
+use crate::cancel::CancelToken;
 use crate::error::{SimError, SimResult};
 use crate::kinematics::{add3, cross, dot3, scale3, sub3};
 use crate::units::{self, nzero};
@@ -75,6 +76,11 @@ pub struct StressSample {
 }
 
 pub fn solve_fea(problem: &FeaProblem) -> SimResult<FeaSolution> {
+    solve_fea_cancellable(problem, CancelToken::never())
+}
+
+pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimResult<FeaSolution> {
+    cancel.check()?;
     let nnodes = problem.nodes_mm.len();
     if nnodes == 0 || (problem.t4.is_empty() && problem.t10.is_empty()) {
         return Err(SimError::new("FEA problem has no elements"));
@@ -126,10 +132,16 @@ pub fn solve_fea(problem: &FeaProblem) -> SimResult<FeaSolution> {
 
     let dmat = elastic_d(e, nu);
     let mut trips = Vec::new();
-    for tet in &problem.t4 {
+    for (i, tet) in problem.t4.iter().enumerate() {
+        if i % 16 == 0 {
+            cancel.check()?;
+        }
         assemble_t4(&problem.nodes_mm, *tet, &dmat, &mut trips)?;
     }
-    for tet in &problem.t10 {
+    for (i, tet) in problem.t10.iter().enumerate() {
+        if i % 8 == 0 {
+            cancel.check()?;
+        }
         assemble_t10(&problem.nodes_mm, *tet, &dmat, &mut trips)?;
     }
     let lower_global = linalg::symmetrize_lower(&trips);
@@ -205,7 +217,8 @@ pub fn solve_fea(problem: &FeaProblem) -> SimResult<FeaSolution> {
         for old in 0..nf {
             perm_rhs[inv[old]] = rhs[old];
         }
-        let x_new = linalg::solve_lower(nf, &perm_lower, &perm_rhs, problem.solver)?;
+        let x_new =
+            linalg::solve_lower_cancellable(nf, &perm_lower, &perm_rhs, problem.solver, cancel)?;
         let mut x_old = vec![0.0; nf];
         for (new, &old) in order.iter().enumerate() {
             x_old[old] = x_new[new];
@@ -253,7 +266,10 @@ pub fn solve_fea(problem: &FeaProblem) -> SimResult<FeaSolution> {
     let mut element_stress = Vec::new();
     let mut nodal_sum = vec![[0.0; 6]; nnodes];
     let mut nodal_count = vec![0u32; nnodes];
-    for tet in &problem.t4 {
+    for (i, tet) in problem.t4.iter().enumerate() {
+        if i % 16 == 0 {
+            cancel.check()?;
+        }
         let stress = t4_stress_at_l(&problem.nodes_mm, *tet, &u, [0.25; 4], &dmat)?;
         element_centroids.push(element_centroid4(&problem.nodes_mm, *tet));
         element_stress.push(stress);
@@ -268,7 +284,10 @@ pub fn solve_fea(problem: &FeaProblem) -> SimResult<FeaSolution> {
             nodal_count[node] += 1;
         }
     }
-    for tet in &problem.t10 {
+    for (i, tet) in problem.t10.iter().enumerate() {
+        if i % 8 == 0 {
+            cancel.check()?;
+        }
         let corners = [tet[0], tet[1], tet[2], tet[3]];
         let stress = t10_stress_at_l(&problem.nodes_mm, *tet, &u, [0.25; 4], &dmat)?;
         element_centroids.push(element_centroid4(&problem.nodes_mm, corners));
@@ -1202,5 +1221,59 @@ mod tests {
             cmp.worst_radial_over_p,
             cmp.elements_used
         );
+    }
+
+    fn coarse_cantilever(order: ElementOrder, solver: SolverKind) -> FeaProblem {
+        cantilever_rect_problem(
+            80.0, 10.0, 10.0, 40.0, 6, 2, 2, 210_000.0, 0.3, 250.0, order, solver,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn t4_assembly_cancels_mid_solve() {
+        let problem = coarse_cantilever(ElementOrder::T4, SolverKind::SkylineLdlt);
+        assert!(
+            problem.t4.len() > 16,
+            "need enough tets to check mid-assembly"
+        );
+        solve_fea_cancellable(&problem, CancelToken::never()).unwrap();
+        // Entry check plus the i=0 assembly check succeed; the next assembly check trips.
+        let token = CancelToken::cancel_after_checks(2);
+        let err = solve_fea_cancellable(&problem, &token).unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+    }
+
+    #[test]
+    fn t10_assembly_cancels_mid_solve() {
+        let problem = coarse_cantilever(ElementOrder::T10, SolverKind::PcgJacobi);
+        assert!(
+            problem.t10.len() > 8,
+            "need enough tets to check mid-assembly"
+        );
+        solve_fea_cancellable(&problem, CancelToken::never()).unwrap();
+        let token = CancelToken::cancel_after_checks(2);
+        let err = solve_fea_cancellable(&problem, &token).unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+    }
+
+    #[test]
+    fn fea_cancels_from_another_thread() {
+        let problem = coarse_cantilever(ElementOrder::T10, SolverKind::SkylineLdlt);
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let worker = std::thread::spawn(move || solve_fea_cancellable(&problem, &worker_token));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        token.cancel();
+        match worker.join().expect("FEA worker panicked") {
+            Ok(_) => {
+                let again = CancelToken::new();
+                again.cancel();
+                let problem = coarse_cantilever(ElementOrder::T4, SolverKind::SkylineLdlt);
+                let err = solve_fea_cancellable(&problem, &again).unwrap_err();
+                assert!(err.canceled);
+            }
+            Err(err) => assert!(err.canceled, "{}", err.message),
+        }
     }
 }

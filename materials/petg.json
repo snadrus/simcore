@@ -16,7 +16,16 @@
     "xy_youngs_modulus_mpa": 1810.0,
     "z_youngs_modulus_mpa": 1540.0,
     "xy_tensile_strength_mpa": 34.0,
-    "z_tensile_strength_mpa": 23.0
+    "z_tensile_strength_mpa": 23.0,
+    "e_xy_mpa": 1810.0,
+    "e_z_mpa": 1540.0,
+    "sigma_t_xy_mpa": 34.0,
+    "sigma_t_z_mpa": 23.0,
+    "elongation_pct": 8.6,
+    "hdt_045_c": 69.0,
+    "hdt_18_c": 62.0,
+    "source": "Bambu Lab PETG HF TDS",
+    "nu_assumed": 0.4
   },
   "source": "XY/Z modulus and tensile strength, density, and HDT at 0.45 MPa from Bambu Lab PETG HF TDS. Poisson's ratio is a typical PETG literature value. Tensile strength is used for both yield and ultimate. Nominal simulation defaults, not a design allowable.",
   "schema_version": "1.0.0"

@@ -9,6 +9,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::cancel::CancelToken;
 use crate::collision::{self, TriangleMesh};
 use crate::error::{SimError, SimResult};
 use crate::fea::{
@@ -22,23 +23,35 @@ use crate::units::{self, SCHEMA_VERSION};
 
 /// Run a study document and return canonical JSON, including failures.
 pub fn run_json(text: &str) -> String {
+    run_json_cancellable(text, CancelToken::never())
+}
+
+/// Run a study and abort with a JSON error envelope when `cancel` is set.
+pub fn run_json_cancellable(text: &str, cancel: &CancelToken) -> String {
     let value = match serde_json::from_str::<Value>(text) {
         Ok(value) => value,
         Err(err) => return finish(&error_envelope("", &format!("study json: {err}"))),
     };
-    finish(&run_value(&value))
+    finish(&run_value_cancellable(&value, cancel))
 }
 
 pub fn run_value(value: &Value) -> Value {
+    run_value_cancellable(value, CancelToken::never())
+}
+
+pub fn run_value_cancellable(value: &Value, cancel: &CancelToken) -> Value {
     let study_type = value
         .get("study_type")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if let Err(err) = cancel.check() {
+        return error_envelope(&study_type, &err.message);
+    }
     let ran = match study_type.as_str() {
-        "kinematic_clash" => run_kinematic(value),
-        "static_structural" => run_structural(value),
-        "cnc_cutting" => run_cnc(value),
+        "kinematic_clash" => run_kinematic(value, cancel),
+        "static_structural" => run_structural(value, cancel),
+        "cnc_cutting" => run_cnc(value, cancel),
         "" => Err(SimError::new("study_type is required")),
         other => Err(SimError::new(format!(
             "unknown study_type '{other}', expected kinematic_clash, static_structural, or cnc_cutting"
@@ -48,6 +61,13 @@ pub fn run_value(value: &Value) -> Value {
         Ok(body) => body,
         Err(err) => error_envelope(&study_type, &err.message),
     }
+}
+
+pub fn study_was_canceled(value: &Value) -> bool {
+    value
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| messages.iter().any(|m| m.as_str() == Some("canceled")))
 }
 
 fn finish(value: &Value) -> String {
@@ -111,12 +131,34 @@ fn check_version(version: &str) -> SimResult<()> {
     }
 }
 
-fn validate_cards(cards: &[Material]) -> SimResult<()> {
-    if cards.is_empty() {
-        return Ok(());
+fn load_study_materials(cards: &[Value]) -> SimResult<Vec<Material>> {
+    cards
+        .iter()
+        .enumerate()
+        .map(|(i, card)| {
+            material::load_material_value(card)
+                .map_err(|err| SimError::new(format!("materials[{i}]: {}", err.message)))
+        })
+        .collect()
+}
+
+fn resolve_study_material(
+    material_id: Option<&str>,
+    material: Option<&Value>,
+    library: &std::collections::BTreeMap<String, Material>,
+) -> SimResult<Material> {
+    if let Some(value) = material {
+        return material::resolve_material_ref(value, library);
     }
-    material::library_with(cards.iter().cloned())?;
-    Ok(())
+    if let Some(id) = material_id {
+        return library
+            .get(id)
+            .cloned()
+            .ok_or_else(|| SimError::new(format!("unknown material '{id}'")));
+    }
+    Err(SimError::new(
+        "material or material_id is required: a built-in id string or an inline material card",
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,7 +208,7 @@ struct KinematicStudy {
     schema_version: String,
     study_type: String,
     #[serde(default)]
-    materials: Vec<Material>,
+    materials: Vec<Value>,
     #[serde(default)]
     chain: Vec<LinkInput>,
     #[serde(default)]
@@ -179,14 +221,16 @@ struct KinematicStudy {
     mechanism: Option<MechanismSpec>,
 }
 
-fn run_kinematic(value: &Value) -> SimResult<Value> {
+fn run_kinematic(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
     let study: KinematicStudy = serde_json::from_value(value.clone())
         .map_err(|err| SimError::new(format!("kinematic_clash: {err}")))?;
     check_version(&study.schema_version)?;
     if study.study_type != "kinematic_clash" {
         return Err(SimError::new("study_type does not match kinematic_clash"));
     }
-    validate_cards(&study.materials)?;
+    cancel.check()?;
+    let cards = load_study_materials(&study.materials)?;
+    material::library_with(cards)?;
     if study.chain.is_empty()
         && study.mechanism.is_none()
         && study.pairs.is_empty()
@@ -239,7 +283,8 @@ fn run_kinematic(value: &Value) -> SimResult<Value> {
                 pair[1]
             ))
         })?;
-        let hit = collision::clearance(left, right)?;
+        cancel.check()?;
+        let hit = collision::clearance_cancellable(left, right, cancel)?;
         clash |= hit.clash;
         clearances.push(json!({
             "a": pair[0],
@@ -271,7 +316,7 @@ fn run_kinematic(value: &Value) -> SimResult<Value> {
                 clash: clash_sample,
                 precision,
                 ..
-            } => collision::bisect_revolute(
+            } => collision::bisect_revolute_cancellable(
                 &moving,
                 &fixed,
                 *origin_mm,
@@ -279,13 +324,21 @@ fn run_kinematic(value: &Value) -> SimResult<Value> {
                 *clear,
                 *clash_sample,
                 *precision,
+                cancel,
             )?,
             BisectSpec::Slider {
                 clear,
                 clash: clash_sample,
                 precision,
                 ..
-            } => collision::bisect_slider(&moving, &fixed, *clear, *clash_sample, *precision)?,
+            } => collision::bisect_slider_cancellable(
+                &moving,
+                &fixed,
+                *clear,
+                *clash_sample,
+                *precision,
+                cancel,
+            )?,
         };
         messages.push(
             "bisection uses stored mesh coordinates and does not set the study clash flag".into(),
@@ -423,13 +476,16 @@ struct SampleSpec {
 struct StructuralStudy {
     schema_version: String,
     study_type: String,
-    material_id: String,
+    #[serde(default)]
+    material_id: Option<String>,
+    #[serde(default)]
+    material: Option<Value>,
     #[serde(default = "default_xy")]
     build_direction: String,
     #[serde(default = "default_solver_name")]
     solver: String,
     #[serde(default)]
-    materials: Vec<Material>,
+    materials: Vec<Value>,
     #[serde(default)]
     samples: Vec<SampleSpec>,
     model: StructuralModel,
@@ -463,17 +519,22 @@ fn parse_direction(text: &str) -> SimResult<BuildDirection> {
     }
 }
 
-fn run_structural(value: &Value) -> SimResult<Value> {
+fn run_structural(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
     let study: StructuralStudy = serde_json::from_value(value.clone())
         .map_err(|err| SimError::new(format!("static_structural: {err}")))?;
     check_version(&study.schema_version)?;
     if study.study_type != "static_structural" {
         return Err(SimError::new("study_type does not match static_structural"));
     }
-    let library = material::library_with(study.materials.iter().cloned())?;
-    let mat = library
-        .get(&study.material_id)
-        .ok_or_else(|| SimError::new(format!("unknown material '{}'", study.material_id)))?;
+    cancel.check()?;
+    let cards = load_study_materials(&study.materials)?;
+    let library = material::library_with(cards)?;
+    let mat = resolve_study_material(
+        study.material_id.as_deref(),
+        study.material.as_ref(),
+        &library,
+    )?;
+    let material_id = mat.id.clone();
     let direction = parse_direction(&study.build_direction)?;
     let props = mat.effective(direction);
     let solver = SolverKind::parse(&study.solver)?;
@@ -572,7 +633,7 @@ fn run_structural(value: &Value) -> SimResult<Value> {
         }
     };
     let (problem, beam_dims) = problem;
-    let solved = fea::solve_fea(&problem)?;
+    let solved = fea::solve_fea_cancellable(&problem, cancel)?;
 
     if let Some((length, width, height, load)) = beam_dims {
         let section = fea::rectangular_section(width, height, props.poissons_ratio)?;
@@ -666,7 +727,7 @@ fn run_structural(value: &Value) -> SimResult<Value> {
             "build_direction": study.build_direction,
             "displacements_mm": solved.displacements_mm,
             "element_von_mises_mpa": solved.element_von_mises_mpa,
-            "material_id": study.material_id,
+            "material_id": material_id,
             "max_displacement_mm": solved.max_displacement_mm,
             "max_principal_mpa": solved.max_principal_mpa,
             "max_von_mises_mpa": solved.max_von_mises_mpa,
@@ -691,10 +752,13 @@ fn run_structural(value: &Value) -> SimResult<Value> {
 struct CncStudy {
     schema_version: String,
     study_type: String,
-    material_id: String,
+    #[serde(default)]
+    material_id: Option<String>,
+    #[serde(default)]
+    material: Option<Value>,
     operation: String,
     #[serde(default)]
-    materials: Vec<Material>,
+    materials: Vec<Value>,
     #[serde(default)]
     chip_width_mm: Option<f64>,
     #[serde(default)]
@@ -731,21 +795,25 @@ struct CncStudy {
     ka_c_mpa: Option<f64>,
 }
 
-fn run_cnc(value: &Value) -> SimResult<Value> {
+fn run_cnc(value: &Value, cancel: &CancelToken) -> SimResult<Value> {
     let study: CncStudy = serde_json::from_value(value.clone())
         .map_err(|err| SimError::new(format!("cnc_cutting: {err}")))?;
     check_version(&study.schema_version)?;
     if study.study_type != "cnc_cutting" {
         return Err(SimError::new("study_type does not match cnc_cutting"));
     }
-    let library = material::library_with(study.materials.iter().cloned())?;
-    let mat = library
-        .get(&study.material_id)
-        .ok_or_else(|| SimError::new(format!("unknown material '{}'", study.material_id)))?;
+    cancel.check()?;
+    let cards = load_study_materials(&study.materials)?;
+    let library = material::library_with(cards)?;
+    let mat = resolve_study_material(
+        study.material_id.as_deref(),
+        study.material.as_ref(),
+        &library,
+    )?;
     let card = mat.cnc_cutting.as_ref();
     let mut messages = Vec::new();
     let mut result = serde_json::Map::new();
-    result.insert("material_id".into(), json!(study.material_id));
+    result.insert("material_id".into(), json!(mat.id));
     result.insert("operation".into(), json!(study.operation));
 
     let lateral = match study.operation.as_str() {
@@ -1001,5 +1069,516 @@ mod tests {
                 > 0.0
         );
         assert!(value["result"]["min_safety_factor"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn pa_cf_structural_study_uses_the_builtin_card() {
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "static_structural",
+            "material_id": "pa_cf",
+            "build_direction": "z",
+            "model": {
+                "kind": "cantilever_rect",
+                "length_mm": 40.0,
+                "width_mm": 8.0,
+                "height_mm": 8.0,
+                "load_n": 20.0,
+                "nx": 2,
+                "ny": 1,
+                "nz": 1,
+                "element": "t4"
+            }
+        }"#;
+        let value: Value = serde_json::from_str(&run_json(text)).unwrap();
+        assert_eq!(value["status"], "ok");
+        assert!((value["result"]["youngs_modulus_mpa"].as_f64().unwrap() - 2180.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inline_material_card_runs_without_a_builtin_id() {
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "static_structural",
+            "material": {
+                "schema_version": "1.0.0",
+                "id": "custom_petg",
+                "name": "Custom PETG",
+                "category": "polymer",
+                "standard": "lab",
+                "density_g_cm3": 1.27,
+                "youngs_modulus_mpa": 1800.0,
+                "poissons_ratio": 0.4,
+                "yield_strength_mpa": 30.0,
+                "ultimate_strength_mpa": 30.0,
+                "print_anisotropy": {
+                    "e_xy_mpa": 1800.0,
+                    "e_z_mpa": 1500.0,
+                    "sigma_t_xy_mpa": 30.0,
+                    "sigma_t_z_mpa": 22.0,
+                    "elongation_pct": 8.0,
+                    "hdt_045_c": 70.0,
+                    "hdt_18_c": 63.0,
+                    "source": "lab",
+                    "nu_assumed": 0.4
+                },
+                "source": "lab"
+            },
+            "model": {
+                "kind": "cantilever_rect",
+                "length_mm": 40.0,
+                "width_mm": 8.0,
+                "height_mm": 8.0,
+                "load_n": 20.0,
+                "nx": 2,
+                "ny": 1,
+                "nz": 1,
+                "element": "t4"
+            }
+        }"#;
+        let value: Value = serde_json::from_str(&run_json(text)).unwrap();
+        assert_eq!(value["status"], "ok", "{value}");
+        assert_eq!(value["result"]["material_id"], "custom_petg");
+        assert!((value["result"]["youngs_modulus_mpa"].as_f64().unwrap() - 1800.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn invalid_inline_material_returns_structured_error_json() {
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "static_structural",
+            "material": {"id": "broken"},
+            "model": {
+                "kind": "cantilever_rect",
+                "length_mm": 40.0,
+                "width_mm": 8.0,
+                "height_mm": 8.0,
+                "load_n": 20.0,
+                "nx": 2,
+                "ny": 1,
+                "nz": 1,
+                "element": "t4"
+            }
+        }"#;
+        let value: Value = serde_json::from_str(&run_json(text)).unwrap();
+        assert_eq!(value["status"], "error");
+        let message = value["messages"][0].as_str().unwrap();
+        assert!(message.contains("custom material card"), "{message}");
+    }
+
+    #[test]
+    fn precanceled_token_returns_canceled_error_json() {
+        let token = CancelToken::new();
+        token.cancel();
+        let text = r#"{
+            "schema_version": "1.0.0",
+            "study_type": "kinematic_clash",
+            "mechanism": {"type": "crank_slider", "crank_mm": 30.0, "rod_mm": 80.0, "angle_deg": 0.0}
+        }"#;
+        let value: Value = serde_json::from_str(&run_json_cancellable(text, &token)).unwrap();
+        assert_eq!(value["status"], "error");
+        assert!(study_was_canceled(&value));
+        let open = CancelToken::new();
+        let ok: Value = serde_json::from_str(&run_json_cancellable(text, &open)).unwrap();
+        assert_eq!(ok["status"], "ok");
+    }
+
+    fn custom_polymer(
+        e_xy: f64,
+        e_z: f64,
+        sigma_xy: f64,
+        sigma_z: f64,
+        nu: f64,
+        density: f64,
+    ) -> Value {
+        json!({
+            "schema_version": "1.0.0",
+            "id": "custom_petg",
+            "name": "Custom PETG",
+            "category": "polymer",
+            "standard": "lab",
+            "density_g_cm3": density,
+            "youngs_modulus_mpa": e_xy,
+            "poissons_ratio": nu,
+            "yield_strength_mpa": sigma_xy,
+            "ultimate_strength_mpa": sigma_xy,
+            "print_anisotropy": {
+                "e_xy_mpa": e_xy,
+                "e_z_mpa": e_z,
+                "sigma_t_xy_mpa": sigma_xy,
+                "sigma_t_z_mpa": sigma_z,
+                "elongation_pct": 8.0,
+                "hdt_045_c": 70.0,
+                "hdt_18_c": 63.0,
+                "source": "lab",
+                "nu_assumed": nu
+            },
+            "source": "lab"
+        })
+    }
+
+    fn custom_metal() -> Value {
+        json!({
+            "schema_version": "1.0.0",
+            "id": "custom_al",
+            "name": "Custom aluminium",
+            "category": "metal",
+            "standard": "lab",
+            "density_g_cm3": 2.55,
+            "youngs_modulus_mpa": 64000.0,
+            "poissons_ratio": 0.33,
+            "yield_strength_mpa": 240.0,
+            "ultimate_strength_mpa": 280.0,
+            "cnc_cutting": {
+                "kc1_1_mpa": 700.0,
+                "mc": 0.25,
+                "kt_c_mpa": 700.0 * 0.1_f64.powf(-0.25),
+                "kr_c_mpa": 315.0,
+                "ka_c_mpa": 175.0,
+                "kr_over_kt": 0.45,
+                "ka_over_kt": 0.25,
+                "vc_m_per_min": 280.0,
+                "fz_mm": 0.1,
+                "rake_deg": 0.0
+            },
+            "source": "lab"
+        })
+    }
+
+    fn cantilever_study(material: Value, direction: &str, element: &str) -> Value {
+        json!({
+            "schema_version": "1.0.0",
+            "study_type": "static_structural",
+            "material": material,
+            "build_direction": direction,
+            "solver": "skyline_ldlt",
+            "model": {
+                "kind": "cantilever_rect",
+                "length_mm": 40.0,
+                "width_mm": 8.0,
+                "height_mm": 8.0,
+                "load_n": 20.0,
+                "nx": 2,
+                "ny": 1,
+                "nz": 1,
+                "element": element
+            }
+        })
+    }
+
+    fn run_ok(study: &Value) -> Value {
+        let value = run_value(study);
+        assert_eq!(value["status"], "ok", "{value}");
+        value
+    }
+
+    fn run_err(study: &Value) -> Value {
+        let text = run_json(&study.to_string());
+        let value: Value = serde_json::from_str(&text).expect("structured error JSON");
+        assert_eq!(value["status"], "error", "{value}");
+        assert!(value["messages"].as_array().is_some_and(|m| !m.is_empty()));
+        value
+    }
+
+    #[test]
+    fn inline_polymer_cantilever_and_solid_follow_e_nu_yield_and_anisotropy() {
+        let card = custom_polymer(1800.0, 1200.0, 30.0, 18.0, 0.4, 1.27);
+        let xy = run_ok(&cantilever_study(card.clone(), "xy", "t4"));
+        let z = run_ok(&cantilever_study(card.clone(), "z", "t10"));
+        assert_eq!(xy["result"]["material_id"], "custom_petg");
+        assert!((xy["result"]["youngs_modulus_mpa"].as_f64().unwrap() - 1800.0).abs() < 1e-9);
+        assert!((xy["result"]["yield_strength_mpa"].as_f64().unwrap() - 30.0).abs() < 1e-9);
+        assert!((z["result"]["youngs_modulus_mpa"].as_f64().unwrap() - 1200.0).abs() < 1e-9);
+        assert!((z["result"]["yield_strength_mpa"].as_f64().unwrap() - 18.0).abs() < 1e-9);
+        let xy_defl = xy["result"]["analytical"]["timoshenko_tip_deflection_mm"]
+            .as_f64()
+            .unwrap();
+        let z_defl = z["result"]["analytical"]["timoshenko_tip_deflection_mm"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            z_defl > xy_defl,
+            "Z build must be softer: {z_defl} vs {xy_defl}"
+        );
+
+        let stiffer = custom_polymer(3600.0, 2400.0, 30.0, 18.0, 0.4, 1.27);
+        let stiff = run_ok(&cantilever_study(stiffer, "xy", "t4"));
+        let stiff_defl = stiff["result"]["analytical"]["timoshenko_tip_deflection_mm"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (xy_defl / stiff_defl - 2.0).abs() < 0.05,
+            "deflection should scale with 1/E: {xy_defl} vs {stiff_defl}"
+        );
+
+        let low_nu = custom_polymer(1800.0, 1200.0, 30.0, 18.0, 0.25, 1.27);
+        let high_nu = custom_polymer(1800.0, 1200.0, 30.0, 18.0, 0.45, 1.27);
+        let low = run_ok(&cantilever_study(low_nu, "xy", "t4"));
+        let high = run_ok(&cantilever_study(high_nu, "xy", "t4"));
+        let d_low = low["result"]["analytical"]["timoshenko_tip_deflection_mm"]
+            .as_f64()
+            .unwrap();
+        let d_high = high["result"]["analytical"]["timoshenko_tip_deflection_mm"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (d_low - d_high).abs() > 1e-9,
+            "nu must change the shear contribution: {d_low} vs {d_high}"
+        );
+
+        let denser = custom_polymer(1800.0, 1200.0, 30.0, 18.0, 0.4, 1.40);
+        let dense = run_ok(&cantilever_study(denser, "xy", "t4"));
+        assert_eq!(
+            dense["result"]["max_displacement_mm"],
+            xy["result"]["max_displacement_mm"]
+        );
+
+        let mesh = crate::fea::box_beam_mesh(20.0, 6.0, 6.0, 2, 1, 1).unwrap();
+        let nodes = mesh.nodes_mm.clone();
+        let mut constraints = Vec::new();
+        for (i, p) in nodes.iter().enumerate() {
+            if p[0] <= 1e-12 {
+                constraints.push(json!({"node": i, "dof": 0, "value_mm": 0.0}));
+                constraints.push(json!({"node": i, "dof": 1, "value_mm": 0.0}));
+                constraints.push(json!({"node": i, "dof": 2, "value_mm": 0.0}));
+            }
+        }
+        let mut forces = vec![json!([0.0, 0.0, 0.0]); nodes.len()];
+        let tip = nodes
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1[0].total_cmp(&b.1[0]))
+            .unwrap()
+            .0;
+        forces[tip] = json!([0.0, -10.0, 0.0]);
+        let solid = json!({
+            "schema_version": "1.0.0",
+            "study_type": "static_structural",
+            "material": card,
+            "build_direction": "z",
+            "model": {
+                "kind": "mesh",
+                "nodes_mm": nodes,
+                "t4": mesh.tets.clone(),
+                "t10": [],
+                "constraints": constraints,
+                "forces_n": forces
+            }
+        });
+        let solved = run_ok(&solid);
+        assert!((solved["result"]["youngs_modulus_mpa"].as_f64().unwrap() - 1200.0).abs() < 1e-9);
+        assert!((solved["result"]["yield_strength_mpa"].as_f64().unwrap() - 18.0).abs() < 1e-9);
+        assert!(solved["result"]["max_displacement_mm"].as_f64().unwrap() > 0.0);
+        assert!(solved["result"]["min_safety_factor"].as_f64().unwrap() > 0.0);
+
+        let mut t10_nodes = mesh.nodes_mm.clone();
+        let t10 = crate::fea::promote_t10(&mut t10_nodes, &mesh.tets);
+        let mut t10_constraints = Vec::new();
+        for (i, p) in t10_nodes.iter().enumerate() {
+            if p[0] <= 1e-12 {
+                t10_constraints.push(json!({"node": i, "dof": 0, "value_mm": 0.0}));
+                t10_constraints.push(json!({"node": i, "dof": 1, "value_mm": 0.0}));
+                t10_constraints.push(json!({"node": i, "dof": 2, "value_mm": 0.0}));
+            }
+        }
+        let mut t10_forces = vec![json!([0.0, 0.0, 0.0]); t10_nodes.len()];
+        let t10_tip = t10_nodes
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1[0].total_cmp(&b.1[0]))
+            .unwrap()
+            .0;
+        t10_forces[t10_tip] = json!([0.0, -10.0, 0.0]);
+        let t10_solid = json!({
+            "schema_version": "1.0.0",
+            "study_type": "static_structural",
+            "material": custom_polymer(1800.0, 1200.0, 30.0, 18.0, 0.4, 1.27),
+            "build_direction": "xy",
+            "model": {
+                "kind": "mesh",
+                "nodes_mm": t10_nodes,
+                "t4": [],
+                "t10": t10,
+                "constraints": t10_constraints,
+                "forces_n": t10_forces
+            }
+        });
+        let t10_solved = run_ok(&t10_solid);
+        assert!(
+            (t10_solved["result"]["youngs_modulus_mpa"].as_f64().unwrap() - 1800.0).abs() < 1e-9
+        );
+        assert!(t10_solved["result"]["n_nodes"].as_u64().unwrap() > nodes.len() as u64);
+    }
+
+    #[test]
+    fn inline_metal_cnc_study_uses_card_cutting_and_stiffness() {
+        let card = custom_metal();
+        let study = json!({
+            "schema_version": "1.0.0",
+            "study_type": "cnc_cutting",
+            "material": card,
+            "operation": "turning",
+            "chip_width_mm": 2.0,
+            "chip_thickness_mm": 0.1,
+            "diameter_mm": 10.0,
+            "stickout_mm": 40.0
+        });
+        let value = run_ok(&study);
+        assert_eq!(value["result"]["material_id"], "custom_al");
+        let force = value["result"]["force_c_n"].as_f64().unwrap();
+        let expected = 700.0 * 0.1_f64.powf(0.75) * 2.0;
+        assert!((force - expected).abs() / expected < 1e-9, "force {force}");
+        assert!(value["result"]["deflection_mm"].as_f64().unwrap() > 0.0);
+        assert!(value["result"]["safety_factor"].as_f64().unwrap() > 1.0);
+
+        let mut softer = custom_metal();
+        softer["youngs_modulus_mpa"] = json!(32000.0);
+        let mut softer_study = study.clone();
+        softer_study["material"] = softer;
+        let soft = run_ok(&softer_study);
+        assert!(
+            soft["result"]["deflection_mm"].as_f64().unwrap()
+                > value["result"]["deflection_mm"].as_f64().unwrap()
+        );
+
+        let mut weaker = custom_metal();
+        weaker["yield_strength_mpa"] = json!(80.0);
+        let mut weaker_study = study.clone();
+        weaker_study["material"] = weaker;
+        let weak = run_ok(&weaker_study);
+        assert!(
+            weak["result"]["safety_factor"].as_f64().unwrap()
+                < value["result"]["safety_factor"].as_f64().unwrap()
+        );
+    }
+
+    #[test]
+    fn invalid_inline_materials_return_structured_errors() {
+        let base = custom_polymer(1800.0, 1200.0, 30.0, 18.0, 0.4, 1.27);
+        let cases: Vec<(&str, Value)> = vec![
+            ("zero E", {
+                let mut card = base.clone();
+                card["youngs_modulus_mpa"] = json!(0.0);
+                card
+            }),
+            ("negative E", {
+                let mut card = base.clone();
+                card["youngs_modulus_mpa"] = json!(-10.0);
+                card
+            }),
+            ("nu low", {
+                let mut card = base.clone();
+                card["poissons_ratio"] = json!(-1.0);
+                card
+            }),
+            ("nu high", {
+                let mut card = base.clone();
+                card["poissons_ratio"] = json!(0.5);
+                card
+            }),
+            ("zero density", {
+                let mut card = base.clone();
+                card["density_g_cm3"] = json!(0.0);
+                card
+            }),
+            ("negative density", {
+                let mut card = base.clone();
+                card["density_g_cm3"] = json!(-1.2);
+                card
+            }),
+            ("empty id", {
+                let mut card = base.clone();
+                card["id"] = json!("");
+                card
+            }),
+            ("empty name", {
+                let mut card = base.clone();
+                card["name"] = json!("");
+                card
+            }),
+            ("zero e_z", {
+                let mut card = base.clone();
+                card["print_anisotropy"]["e_z_mpa"] = json!(0.0);
+                card
+            }),
+            ("negative e_z", {
+                let mut card = base.clone();
+                card["print_anisotropy"]["e_z_mpa"] = json!(-1.0);
+                card
+            }),
+            ("zero sigma_t_z", {
+                let mut card = base.clone();
+                card["print_anisotropy"]["sigma_t_z_mpa"] = json!(0.0);
+                card
+            }),
+            ("E as string", {
+                let mut card = base.clone();
+                card["youngs_modulus_mpa"] = json!("1800");
+                card
+            }),
+            ("anisotropy as array", {
+                let mut card = base.clone();
+                card["print_anisotropy"] = json!([1800.0, 1200.0]);
+                card
+            }),
+            ("card as array", json!([base.clone()])),
+        ];
+        for (label, card) in cases {
+            let study = cantilever_study(card, "xy", "t4");
+            let value = run_err(&study);
+            let message = value["messages"][0].as_str().unwrap_or("");
+            assert!(
+                !message.is_empty(),
+                "{label} produced an empty error: {value}"
+            );
+        }
+
+        let cnc = json!({
+            "schema_version": "1.0.0",
+            "study_type": "cnc_cutting",
+            "material": {
+                "schema_version": "1.0.0",
+                "id": "broken_metal",
+                "name": "Broken",
+                "category": "metal",
+                "standard": "lab",
+                "density_g_cm3": 2.7,
+                "youngs_modulus_mpa": 0.0,
+                "poissons_ratio": 0.33,
+                "yield_strength_mpa": 200.0,
+                "ultimate_strength_mpa": 250.0,
+                "source": "lab"
+            },
+            "operation": "turning",
+            "chip_width_mm": 2.0,
+            "chip_thickness_mm": 0.1,
+            "diameter_mm": 10.0
+        });
+        run_err(&cnc);
+    }
+
+    #[test]
+    fn mid_solve_study_cancel_returns_canceled_json() {
+        let study = json!({
+            "schema_version": "1.0.0",
+            "study_type": "static_structural",
+            "material_id": "steel_1018",
+            "solver": "skyline_ldlt",
+            "model": {
+                "kind": "cantilever_rect",
+                "length_mm": 80.0,
+                "width_mm": 10.0,
+                "height_mm": 10.0,
+                "load_n": 40.0,
+                "nx": 6,
+                "ny": 2,
+                "nz": 2,
+                "element": "t10"
+            }
+        });
+        let token = CancelToken::cancel_after_checks(4);
+        let value = run_value_cancellable(&study, &token);
+        assert_eq!(value["status"], "error");
+        assert!(study_was_canceled(&value), "{value}");
     }
 }

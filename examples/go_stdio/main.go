@@ -80,7 +80,110 @@ func main() {
 		fatal(fmt.Errorf("slider_x_mm = %v", mechanism["slider_x_mm"]))
 	}
 	fmt.Printf("slider_x_mm %.6f\n", slider)
-	call(3, "shutdown", nil)
+
+	materials := call(3, "materials", nil)
+	cards, ok := materials["result"].([]any)
+	if !ok {
+		fatal(fmt.Errorf("materials result is not an array"))
+	}
+	foundPaCf := false
+	for _, raw := range cards {
+		card, _ := raw.(map[string]any)
+		if card["id"] == "pa_cf" {
+			foundPaCf = true
+			if card["youngs_modulus_mpa"].(float64) != 3860 {
+				fatal(fmt.Errorf("pa_cf E = %v", card["youngs_modulus_mpa"]))
+			}
+		}
+	}
+	if !foundPaCf {
+		fatal(fmt.Errorf("pa_cf missing from materials"))
+	}
+
+	paStudy := map[string]any{
+		"schema_version":  "1.0.0",
+		"study_type":      "static_structural",
+		"material_id":     "pa_cf",
+		"build_direction": "z",
+		"model": map[string]any{
+			"kind":      "cantilever_rect",
+			"length_mm": 40.0,
+			"width_mm":  8.0,
+			"height_mm": 8.0,
+			"load_n":    20.0,
+			"nx":        2,
+			"ny":        1,
+			"nz":        1,
+			"element":   "t4",
+		},
+	}
+	paRan := call(4, "run", paStudy)
+	paResult := paRan["result"].(map[string]any)
+	if paResult["status"] != "ok" {
+		fatal(fmt.Errorf("pa_cf study status %v", paResult["status"]))
+	}
+	paBody := paResult["result"].(map[string]any)
+	eZ, _ := paBody["youngs_modulus_mpa"].(float64)
+	if eZ < 2179.999 || eZ > 2180.001 {
+		fatal(fmt.Errorf("pa_cf Z modulus %v", paBody["youngs_modulus_mpa"]))
+	}
+	fmt.Printf("pa_cf_z_mpa %.6f\n", eZ)
+
+	custom := map[string]any{
+		"schema_version": "1.0.0",
+		"study_type":     "static_structural",
+		"material": map[string]any{
+			"schema_version":        "1.0.0",
+			"id":                    "custom_petg",
+			"name":                  "Custom PETG",
+			"category":              "polymer",
+			"standard":              "lab",
+			"density_g_cm3":         1.27,
+			"youngs_modulus_mpa":    1800.0,
+			"poissons_ratio":        0.4,
+			"yield_strength_mpa":    30.0,
+			"ultimate_strength_mpa": 30.0,
+			"print_anisotropy": map[string]any{
+				"e_xy_mpa":        1800.0,
+				"e_z_mpa":         1500.0,
+				"sigma_t_xy_mpa":  30.0,
+				"sigma_t_z_mpa":   22.0,
+				"elongation_pct":  8.0,
+				"hdt_045_c":       70.0,
+				"hdt_18_c":        63.0,
+				"source":          "lab",
+				"nu_assumed":      0.4,
+			},
+			"source": "lab",
+		},
+		"model": map[string]any{
+			"kind":      "cantilever_rect",
+			"length_mm": 40.0,
+			"width_mm":  8.0,
+			"height_mm": 8.0,
+			"load_n":    20.0,
+			"nx":        2,
+			"ny":        1,
+			"nz":        1,
+			"element":   "t4",
+		},
+	}
+	customRan := call(5, "run", custom)
+	customResult := customRan["result"].(map[string]any)
+	if customResult["status"] != "ok" {
+		fatal(fmt.Errorf("custom study status %v messages %v", customResult["status"], customResult["messages"]))
+	}
+	customBody := customResult["result"].(map[string]any)
+	if customBody["material_id"] != "custom_petg" {
+		fatal(fmt.Errorf("custom material_id %v", customBody["material_id"]))
+	}
+	eCustom, _ := customBody["youngs_modulus_mpa"].(float64)
+	if eCustom < 1799.999 || eCustom > 1800.001 {
+		fatal(fmt.Errorf("custom E %v", customBody["youngs_modulus_mpa"]))
+	}
+	fmt.Printf("custom_petg_mpa %.6f\n", eCustom)
+
+	call(6, "shutdown", nil)
 	if err := cmd.Wait(); err != nil {
 		fatal(err)
 	}

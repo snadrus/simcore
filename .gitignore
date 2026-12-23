@@ -1,5 +1,7 @@
 /target/
 **/*.rs.bk
 examples/cpp_smoke/build/
+/build/
+**/cargo/
 .cache/
 *.log

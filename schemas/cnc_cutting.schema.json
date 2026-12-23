@@ -4,11 +4,21 @@
   "title": "CNC cutting load and stick-out study",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "study_type", "material_id", "operation"],
+  "required": ["schema_version", "study_type", "operation"],
+  "anyOf": [
+    { "required": ["material_id"] },
+    { "required": ["material"] }
+  ],
   "properties": {
     "schema_version": { "const": "1.0.0" },
     "study_type": { "const": "cnc_cutting" },
     "material_id": { "type": "string", "minLength": 1 },
+    "material": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "$ref": "material.schema.json" }
+      ]
+    },
     "operation": { "enum": ["turning", "milling"] },
     "materials": { "type": "array", "items": { "$ref": "material.schema.json" } },
     "chip_width_mm": { "type": "number", "exclusiveMinimum": 0 },

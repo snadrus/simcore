@@ -16,7 +16,16 @@
     "xy_youngs_modulus_mpa": 9.8,
     "z_youngs_modulus_mpa": 7.4,
     "xy_tensile_strength_mpa": 27.3,
-    "z_tensile_strength_mpa": 22.3
+    "z_tensile_strength_mpa": 22.3,
+    "e_xy_mpa": 9.8,
+    "e_z_mpa": 7.4,
+    "sigma_t_xy_mpa": 27.3,
+    "sigma_t_z_mpa": 22.3,
+    "elongation_pct": 650.0,
+    "hdt_045_c": null,
+    "hdt_18_c": null,
+    "source": "Bambu Lab TPU 95A HF TDS; elongation_pct stores the published XY lower bound >650%",
+    "nu_assumed": 0.45
   },
   "source": "Bambu Lab TPU 95A HF TDS: density 1.22 g/cm3, tensile modulus 9.8 MPa (XY) and 7.4 MPa (Z), tensile strength 27.3 MPa (XY) and 22.3 MPa (Z). TPU stiffness is strongly strain-dependent; the modulus is the published tensile modulus, not an infinitesimal metal-like E. No distinct yield is published, so tensile strength is used for both yield and ultimate. HDT is not published on that TDS and is omitted. Poisson's ratio 0.45 is a typical elastomer value chosen to remain inside the isotropic compressible range (nu < 0.5). Nominal simulation defaults, not a design allowable.",
   "schema_version": "1.0.0"

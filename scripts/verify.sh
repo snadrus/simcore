@@ -21,4 +21,9 @@ printf '%s\n' \
     '{"jsonrpc":"2.0","id":2,"method":"shutdown"}' \
     | cargo run -p simcore-cli --quiet -- stdio
 
+if command -v go >/dev/null 2>&1; then
+    cargo build -p simcore-cli --quiet
+    (cd examples/go_stdio && go run . ../../target/debug/simcore)
+fi
+
 echo "verify ok"

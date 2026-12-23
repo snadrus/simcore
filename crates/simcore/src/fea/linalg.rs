@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cancel::CancelToken;
 use crate::error::{SimError, SimResult};
 
 /// Maximum skyline entries (lower triangle, including fill-free envelope).
@@ -102,10 +103,13 @@ impl Skyline {
         self.a[self.off[i] + (j - self.left[i])] = v;
     }
 
-    fn factor_ldlt(&mut self) -> SimResult<Vec<f64>> {
+    fn factor_ldlt(&mut self, cancel: &CancelToken) -> SimResult<Vec<f64>> {
         let n = self.n;
         let mut d = vec![0.0; n];
         for i in 0..n {
+            if i % 32 == 0 {
+                cancel.check()?;
+            }
             for j in self.left[i]..i {
                 let mut sum = 0.0;
                 let k0 = self.left[i].max(self.left[j]);
@@ -222,12 +226,24 @@ impl Csr {
     }
 }
 
+#[allow(dead_code)]
 pub fn solve_lower(
     n: usize,
     lower: &[(u32, u32, f64)],
     rhs: &[f64],
     kind: SolverKind,
 ) -> SimResult<Vec<f64>> {
+    solve_lower_cancellable(n, lower, rhs, kind, CancelToken::never())
+}
+
+pub fn solve_lower_cancellable(
+    n: usize,
+    lower: &[(u32, u32, f64)],
+    rhs: &[f64],
+    kind: SolverKind,
+    cancel: &CancelToken,
+) -> SimResult<Vec<f64>> {
+    cancel.check()?;
     if rhs.len() != n {
         return Err(SimError::new(
             "right-hand side length does not match the system",
@@ -239,15 +255,16 @@ pub fn solve_lower(
     match kind {
         SolverKind::SkylineLdlt => {
             let mut sky = Skyline::from_lower(n, lower)?;
-            let d = sky.factor_ldlt()?;
+            let d = sky.factor_ldlt(cancel)?;
+            cancel.check()?;
             Ok(sky.solve(&d, rhs))
         }
-        SolverKind::PcgJacobi => pcg(&Csr::from_lower(n, lower), rhs, false),
-        SolverKind::PcgSsor => pcg(&Csr::from_lower(n, lower), rhs, true),
+        SolverKind::PcgJacobi => pcg(&Csr::from_lower(n, lower), rhs, false, cancel),
+        SolverKind::PcgSsor => pcg(&Csr::from_lower(n, lower), rhs, true, cancel),
     }
 }
 
-fn pcg(a: &Csr, b: &[f64], ssor: bool) -> SimResult<Vec<f64>> {
+fn pcg(a: &Csr, b: &[f64], ssor: bool, cancel: &CancelToken) -> SimResult<Vec<f64>> {
     let n = a.n;
     for (i, &d) in a.diag.iter().enumerate() {
         if !(d.is_finite() && d > 0.0) {
@@ -267,6 +284,7 @@ fn pcg(a: &Csr, b: &[f64], ssor: bool) -> SimResult<Vec<f64>> {
     let max_iter = (20 * n).max(200);
     let tol = 1e-10;
     for _ in 0..max_iter {
+        cancel.check()?;
         if dot(&r, &r).sqrt() <= tol * bnorm {
             return Ok(x);
         }
@@ -541,6 +559,73 @@ mod tests {
         let c = solve_lower(5, &lower, &b, SolverKind::SkylineLdlt).unwrap();
         for i in 0..a.len() {
             assert_eq!(a[i].to_bits(), c[i].to_bits());
+        }
+    }
+
+    fn wide_system(n: usize) -> (Vec<(u32, u32, f64)>, Vec<f64>) {
+        let mut lower = Vec::new();
+        let mut b = vec![0.0; n];
+        for i in 0..n {
+            lower.push((i as u32, i as u32, 4.0));
+            if i + 1 < n {
+                lower.push(((i + 1) as u32, i as u32, -1.0));
+            }
+            b[i] = 1.0;
+        }
+        (lower, b)
+    }
+
+    #[test]
+    fn skyline_cancels_during_factorization() {
+        let (lower, b) = wide_system(96);
+        let open = solve_lower_cancellable(
+            96,
+            &lower,
+            &b,
+            SolverKind::SkylineLdlt,
+            CancelToken::never(),
+        )
+        .unwrap();
+        assert_eq!(open.len(), 96);
+        // Entry check plus the i=0 factor check succeed; the i=32 check trips.
+        let token = CancelToken::cancel_after_checks(2);
+        let err =
+            solve_lower_cancellable(96, &lower, &b, SolverKind::SkylineLdlt, &token).unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+    }
+
+    #[test]
+    fn pcg_cancels_during_iteration() {
+        let (lower, b) = wide_system(48);
+        for kind in [SolverKind::PcgJacobi, SolverKind::PcgSsor] {
+            let open = solve_lower_cancellable(48, &lower, &b, kind, CancelToken::never()).unwrap();
+            assert_eq!(open.len(), 48);
+            // Entry check succeeds; the first PCG iteration check trips.
+            let token = CancelToken::cancel_after_checks(1);
+            let err = solve_lower_cancellable(48, &lower, &b, kind, &token).unwrap_err();
+            assert!(err.canceled, "{kind:?} {}", err.message);
+        }
+    }
+
+    #[test]
+    fn skyline_cancels_from_another_thread() {
+        let (lower, b) = wide_system(256);
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let worker = std::thread::spawn(move || {
+            solve_lower_cancellable(256, &lower, &b, SolverKind::SkylineLdlt, &worker_token)
+        });
+        token.cancel();
+        match worker.join().expect("skyline worker panicked") {
+            Ok(_) => {
+                let again = CancelToken::new();
+                again.cancel();
+                let (lower, b) = wide_system(16);
+                let err = solve_lower_cancellable(16, &lower, &b, SolverKind::SkylineLdlt, &again)
+                    .unwrap_err();
+                assert!(err.canceled);
+            }
+            Err(err) => assert!(err.canceled, "{}", err.message),
         }
     }
 }
