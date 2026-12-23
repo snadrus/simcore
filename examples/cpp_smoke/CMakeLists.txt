@@ -7,5 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../.." simcore_build)
 
+find_package(Threads REQUIRED)
+
 add_executable(cpp_smoke main.cpp)
-target_link_libraries(cpp_smoke PRIVATE simcore::ffi)
+target_link_libraries(cpp_smoke PRIVATE simcore::ffi Threads::Threads)

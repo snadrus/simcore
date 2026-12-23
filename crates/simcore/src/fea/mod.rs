@@ -9,5 +9,7 @@ mod solid;
 
 pub use analytical::*;
 pub use linalg::{SolverKind, SKYLINE_ENTRY_LIMIT};
-pub use mesh::{box_beam_mesh, face_histogram, lame_quarter_mesh, tet_volume, TetMesh};
+pub use mesh::{
+    box_beam_mesh, face_histogram, lame_quarter_mesh, promote_t10, tet_volume, TetMesh,
+};
 pub use solid::*;

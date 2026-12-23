@@ -969,4 +969,79 @@ mod tests {
         let hit = bisect_slider(&block, &wall, 0.0, 50.0, 0.001).unwrap();
         assert!((hit.value - 40.0).abs() <= 0.001, "travel {}", hit.value);
     }
+
+    fn dense_shells() -> (TriangleMesh, TriangleMesh) {
+        let inner = cylinder_shell(10.0, 0.0, 20.0, 48, 8).unwrap();
+        let outer = cylinder_shell(12.0, 0.0, 20.0, 48, 8).unwrap();
+        (inner, outer)
+    }
+
+    #[test]
+    fn clearance_cancels_during_bvh_traversal() {
+        let (inner, outer) = dense_shells();
+        let open = clearance_cancellable(&inner, &outer, CancelToken::never()).unwrap();
+        assert!(!open.clash);
+        // First check is the entry guard; later checks fire inside BVH build/query.
+        let token = CancelToken::cancel_after_checks(6);
+        let err = clearance_cancellable(&inner, &outer, &token).unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+        assert!(token.is_canceled());
+    }
+
+    #[test]
+    fn revolute_bisection_cancels_during_sweep() {
+        let flap = flap_triangle(100.0).unwrap();
+        let stop = box_mesh([70.0, 50.0, -10.0], [95.0, 70.0, 10.0]).unwrap();
+        let open = bisect_revolute_cancellable(
+            &flap,
+            &stop,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            45.0,
+            0.01,
+            CancelToken::never(),
+        )
+        .unwrap();
+        assert!((open.value - 30.0).abs() <= 0.01);
+
+        // Allow the entry check and the first clearance samples, then abort
+        // while the bracket is still shrinking.
+        let token = CancelToken::cancel_after_checks(12);
+        let err = bisect_revolute_cancellable(
+            &flap,
+            &stop,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            45.0,
+            0.01,
+            &token,
+        )
+        .unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+    }
+
+    #[test]
+    fn clearance_cancels_from_another_thread() {
+        let (inner, outer) = dense_shells();
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let worker =
+            std::thread::spawn(move || clearance_cancellable(&inner, &outer, &worker_token));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        token.cancel();
+        match worker.join().expect("clearance worker panicked") {
+            Ok(_) => {
+                // The query finished before the cancel landed; a second run
+                // with a pre-set token must still abort cleanly.
+                let again = CancelToken::new();
+                again.cancel();
+                let (inner, outer) = dense_shells();
+                let err = clearance_cancellable(&inner, &outer, &again).unwrap_err();
+                assert!(err.canceled);
+            }
+            Err(err) => assert!(err.canceled, "{}", err.message),
+        }
+    }
 }

@@ -270,6 +270,12 @@ pub fn validate_material(mat: &Material) -> SimResult<()> {
             mat.id
         )));
     }
+    if mat.name.trim().is_empty() {
+        return Err(SimError::new(format!(
+            "material {} name must be a non-empty string",
+            mat.id
+        )));
+    }
     units::require_positive("density_g_cm3", mat.density_g_cm3)?;
     units::require_positive("youngs_modulus_mpa", mat.youngs_modulus_mpa)?;
     let nu = units::require_finite("poissons_ratio", mat.poissons_ratio)?;
@@ -326,8 +332,18 @@ pub fn validate_material(mat: &Material) -> SimResult<()> {
                     mat.id
                 )));
             }
-            require_matching("e_xy_mpa", aniso.xy_youngs_modulus_mpa, aniso.e_xy_mpa, &mat.id)?;
-            require_matching("e_z_mpa", aniso.z_youngs_modulus_mpa, aniso.e_z_mpa, &mat.id)?;
+            require_matching(
+                "e_xy_mpa",
+                aniso.xy_youngs_modulus_mpa,
+                aniso.e_xy_mpa,
+                &mat.id,
+            )?;
+            require_matching(
+                "e_z_mpa",
+                aniso.z_youngs_modulus_mpa,
+                aniso.e_z_mpa,
+                &mat.id,
+            )?;
             require_matching(
                 "sigma_t_xy_mpa",
                 aniso.xy_tensile_strength_mpa,
@@ -577,7 +593,15 @@ mod tests {
 
     #[test]
     fn polymer_cards_publish_canonical_print_anisotropy_fields() {
-        for id in ["pla", "petg", "abs", "asa", "tpu_95a", "pa_cf", "nylon_pa12"] {
+        for id in [
+            "pla",
+            "petg",
+            "abs",
+            "asa",
+            "tpu_95a",
+            "pa_cf",
+            "nylon_pa12",
+        ] {
             let mat = require_builtin(id).unwrap();
             let aniso = mat.print_anisotropy.as_ref().expect(id);
             assert!(aniso.e_xy_mpa.is_some(), "{id} e_xy_mpa");
@@ -585,7 +609,10 @@ mod tests {
             assert!(aniso.sigma_t_xy_mpa.is_some(), "{id} sigma_t_xy_mpa");
             assert!(aniso.sigma_t_z_mpa.is_some(), "{id} sigma_t_z_mpa");
             assert!(aniso.elongation_pct.is_some(), "{id} elongation_pct");
-            assert!(aniso.source.as_ref().is_some_and(|s| !s.is_empty()), "{id} source");
+            assert!(
+                aniso.source.as_ref().is_some_and(|s| !s.is_empty()),
+                "{id} source"
+            );
             assert!(aniso.nu_assumed.is_some(), "{id} nu_assumed");
         }
     }
@@ -625,6 +652,10 @@ mod tests {
     #[test]
     fn invalid_custom_card_names_the_missing_field() {
         let err = load_material_json(r#"{"schema_version":"1.0.0","id":"bad"}"#).unwrap_err();
-        assert!(err.message.contains("custom material card"), "{}", err.message);
+        assert!(
+            err.message.contains("custom material card"),
+            "{}",
+            err.message
+        );
     }
 }

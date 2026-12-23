@@ -246,7 +246,9 @@ pub unsafe extern "C" fn simcore_cancel_token_cancel(token: *const SimcoreCancel
 /// # Safety
 /// `token` is null or a live token from [`simcore_cancel_token_new`].
 #[no_mangle]
-pub unsafe extern "C" fn simcore_cancel_token_is_canceled(token: *const SimcoreCancelToken) -> bool {
+pub unsafe extern "C" fn simcore_cancel_token_is_canceled(
+    token: *const SimcoreCancelToken,
+) -> bool {
     if token.is_null() {
         return false;
     }
@@ -629,7 +631,7 @@ pub unsafe extern "C" fn simcore_bisect_revolute(
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CString;
+    use std::ffi::{c_char, CString};
 
     use super::*;
 
@@ -800,9 +802,322 @@ mod tests {
             len: 0,
             cap: 0,
         };
-        let rc = unsafe { simcore_run_json_cancellable(study.as_ptr(), std::ptr::null(), &mut buf) };
+        let rc =
+            unsafe { simcore_run_json_cancellable(study.as_ptr(), std::ptr::null(), &mut buf) };
         assert_eq!(rc, SIMCORE_OK);
         let text = take(&mut buf);
         assert!(text.contains("\"status\":\"ok\""));
+    }
+
+    fn bits(value: f64) -> u64 {
+        value.to_bits()
+    }
+
+    #[test]
+    fn v010_numeric_abi_stays_bit_deterministic() {
+        let mut d1 = 0.0;
+        let mut b1 = 0.0;
+        let mut s1 = 0.0;
+        let mut d2 = 0.0;
+        let mut b2 = 0.0;
+        let mut s2 = 0.0;
+        unsafe {
+            assert_eq!(
+                simcore_cantilever_rect(
+                    10.0, 10.0, 100.0, 100.0, 200_000.0, 0.3, &mut d1, &mut b1, &mut s1
+                ),
+                SIMCORE_OK
+            );
+            assert_eq!(
+                simcore_cantilever_rect(
+                    10.0, 10.0, 100.0, 100.0, 200_000.0, 0.3, &mut d2, &mut b2, &mut s2
+                ),
+                SIMCORE_OK
+            );
+        }
+        assert_eq!(bits(d1), bits(d2));
+        assert_eq!(bits(b1), bits(b2));
+        assert_eq!(bits(s1), bits(s2));
+        assert!((b1 - 0.2).abs() < 1e-12);
+        assert!((s1 - 60.0).abs() < 1e-9);
+
+        unsafe {
+            assert_eq!(
+                simcore_cantilever_circ(
+                    10.0, 40.0, 50.0, 70_000.0, 0.33, &mut d1, &mut b1, &mut s1
+                ),
+                SIMCORE_OK
+            );
+            assert_eq!(
+                simcore_cantilever_circ(
+                    10.0, 40.0, 50.0, 70_000.0, 0.33, &mut d2, &mut b2, &mut s2
+                ),
+                SIMCORE_OK
+            );
+        }
+        assert_eq!(bits(d1), bits(d2));
+        assert!(d1 > b1 && s1 > 0.0);
+
+        let mut sr1 = 0.0;
+        let mut st1 = 0.0;
+        let mut sr2 = 0.0;
+        let mut st2 = 0.0;
+        unsafe {
+            assert_eq!(
+                simcore_lame(10.0, 20.0, 50.0, 10.0, 0.3, &mut sr1, &mut st1),
+                SIMCORE_OK
+            );
+            assert_eq!(
+                simcore_lame(10.0, 20.0, 50.0, 10.0, 0.3, &mut sr2, &mut st2),
+                SIMCORE_OK
+            );
+        }
+        assert_eq!(bits(sr1), bits(sr2));
+        assert_eq!(bits(st1), bits(st2));
+
+        let mut fc1 = 0.0;
+        let mut pw1 = 0.0;
+        let mut tq1 = 0.0;
+        let mut fc2 = 0.0;
+        let mut pw2 = 0.0;
+        let mut tq2 = 0.0;
+        unsafe {
+            assert_eq!(
+                simcore_kienzle(
+                    800.0, 0.25, 2.0, 0.1, 0.0, 300.0, 10.0, &mut fc1, &mut pw1, &mut tq1
+                ),
+                SIMCORE_OK
+            );
+            assert_eq!(
+                simcore_kienzle(
+                    800.0, 0.25, 2.0, 0.1, 0.0, 300.0, 10.0, &mut fc2, &mut pw2, &mut tq2
+                ),
+                SIMCORE_OK
+            );
+        }
+        let expected = 800.0 * 0.1_f64.powf(-0.25) * 2.0 * 0.1;
+        assert!((fc1 - expected).abs() / expected < 1e-12);
+        assert_eq!(bits(fc1), bits(fc2));
+        assert_eq!(bits(pw1), bits(pw2));
+        assert_eq!(bits(tq1), bits(tq2));
+
+        let mut x1 = 0.0;
+        let mut x2 = 0.0;
+        unsafe {
+            assert_eq!(simcore_crank_slider_x(30.0, 80.0, 0.0, &mut x1), SIMCORE_OK);
+            assert_eq!(simcore_crank_slider_x(30.0, 80.0, 0.0, &mut x2), SIMCORE_OK);
+        }
+        assert_eq!(bits(x1), bits(x2));
+        assert!((x1 - 110.0).abs() < 1e-9);
+
+        let va = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let ta = [0u32, 1, 2];
+        let vb = [0.0, 0.0, 1.5, 1.0, 0.0, 1.5, 0.0, 1.0, 1.5];
+        let mut dist1 = 0.0;
+        let mut dist2 = 0.0;
+        let mut clash1 = -1;
+        let mut clash2 = -1;
+        unsafe {
+            assert_eq!(
+                simcore_mesh_clearance(
+                    va.as_ptr(),
+                    3,
+                    ta.as_ptr(),
+                    1,
+                    vb.as_ptr(),
+                    3,
+                    ta.as_ptr(),
+                    1,
+                    &mut dist1,
+                    &mut clash1
+                ),
+                SIMCORE_OK
+            );
+            assert_eq!(
+                simcore_mesh_clearance(
+                    va.as_ptr(),
+                    3,
+                    ta.as_ptr(),
+                    1,
+                    vb.as_ptr(),
+                    3,
+                    ta.as_ptr(),
+                    1,
+                    &mut dist2,
+                    &mut clash2
+                ),
+                SIMCORE_OK
+            );
+        }
+        assert_eq!(bits(dist1), bits(dist2));
+        assert_eq!(clash1, clash2);
+        assert!((dist1 - 1.5).abs() < 1e-9);
+
+        let flap_v = [0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 100.0, 0.0, 0.0];
+        let flap_t = [0u32, 1, 2];
+        let stop_v = [
+            70.0, 50.0, -10.0, 95.0, 50.0, -10.0, 95.0, 70.0, -10.0, 70.0, 70.0, -10.0, 70.0, 50.0,
+            10.0, 95.0, 50.0, 10.0, 95.0, 70.0, 10.0, 70.0, 70.0, 10.0,
+        ];
+        let stop_t = [
+            0u32, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 3, 6, 2, 3, 7, 6, 0, 7, 3, 0,
+            4, 7, 1, 2, 6, 1, 6, 5,
+        ];
+        let mut ang1 = 0.0;
+        let mut ang2 = 0.0;
+        unsafe {
+            assert_eq!(
+                simcore_bisect_revolute(
+                    flap_v.as_ptr(),
+                    3,
+                    flap_t.as_ptr(),
+                    1,
+                    stop_v.as_ptr(),
+                    8,
+                    stop_t.as_ptr(),
+                    12,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    45.0,
+                    0.01,
+                    &mut ang1
+                ),
+                SIMCORE_OK
+            );
+            assert_eq!(
+                simcore_bisect_revolute(
+                    flap_v.as_ptr(),
+                    3,
+                    flap_t.as_ptr(),
+                    1,
+                    stop_v.as_ptr(),
+                    8,
+                    stop_t.as_ptr(),
+                    12,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    45.0,
+                    0.01,
+                    &mut ang2
+                ),
+                SIMCORE_OK
+            );
+        }
+        assert_eq!(bits(ang1), bits(ang2));
+        assert!((ang1 - 30.0).abs() <= 0.01, "angle {ang1}");
+
+        let mut mats1 = SimcoreBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        let mut mats2 = SimcoreBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        unsafe {
+            assert_eq!(simcore_materials_json(&mut mats1), SIMCORE_OK);
+            assert_eq!(simcore_materials_json(&mut mats2), SIMCORE_OK);
+        }
+        let a = take(&mut mats1);
+        let b = take(&mut mats2);
+        assert_eq!(a, b);
+        assert!(a.contains("\"id\":\"pa_cf\""));
+
+        let study = CString::new(
+            r#"{"schema_version":"1.0.0","study_type":"kinematic_clash","mechanism":{"type":"crank_slider","crank_mm":30,"rod_mm":80,"angle_deg":0}}"#,
+        )
+        .unwrap();
+        let mut body1 = SimcoreBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        let mut body2 = SimcoreBuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        unsafe {
+            assert_eq!(simcore_run_json(study.as_ptr(), &mut body1), SIMCORE_OK);
+            assert_eq!(simcore_run_json(study.as_ptr(), &mut body2), SIMCORE_OK);
+        }
+        assert_eq!(take(&mut body1), take(&mut body2));
+    }
+
+    #[test]
+    fn cancel_token_reuse_and_threaded_mid_solve_abort() {
+        unsafe {
+            simcore_cancel_token_free(std::ptr::null_mut());
+            simcore_cancel_token_cancel(std::ptr::null());
+        }
+        let token = simcore_cancel_token_new();
+        unsafe {
+            simcore_cancel_token_cancel(token);
+            simcore_cancel_token_cancel(token);
+            assert!(simcore_cancel_token_is_canceled(token));
+        }
+
+        let study = CString::new(
+            r#"{"schema_version":"1.0.0","study_type":"static_structural","material_id":"steel_1018","solver":"skyline_ldlt","model":{"kind":"cantilever_rect","length_mm":80.0,"width_mm":10.0,"height_mm":10.0,"load_n":40.0,"nx":8,"ny":3,"nz":3,"element":"t10"}}"#,
+        )
+        .unwrap();
+
+        let mut canceled = false;
+        for _ in 0..4 {
+            let live = simcore_cancel_token_new();
+            let token_addr = live as usize;
+            let study_ptr = study.as_ptr() as usize;
+            let worker = std::thread::spawn(move || {
+                let mut buf = SimcoreBuf {
+                    data: std::ptr::null_mut(),
+                    len: 0,
+                    cap: 0,
+                };
+                let rc = unsafe {
+                    simcore_run_json_cancellable(
+                        study_ptr as *const c_char,
+                        token_addr as *const SimcoreCancelToken,
+                        &mut buf,
+                    )
+                };
+                let text = if buf.data.is_null() {
+                    String::new()
+                } else {
+                    take(&mut buf)
+                };
+                (rc, text)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            unsafe { simcore_cancel_token_cancel(live) };
+            let (rc, text) = worker.join().expect("FFI worker panicked");
+            unsafe { simcore_cancel_token_free(live) };
+            if rc == SIMCORE_CANCELED {
+                assert!(text.contains("canceled"), "{text}");
+                canceled = true;
+                break;
+            }
+            assert_eq!(rc, SIMCORE_OK, "{text}");
+        }
+        assert!(
+            canceled,
+            "threaded cancel never landed during the FEA study"
+        );
+
+        unsafe { simcore_cancel_token_free(token) };
+        let fresh = simcore_cancel_token_new();
+        assert!(!unsafe { simcore_cancel_token_is_canceled(fresh) });
+        unsafe { simcore_cancel_token_free(fresh) };
     }
 }

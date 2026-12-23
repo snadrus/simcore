@@ -217,7 +217,8 @@ pub fn solve_fea_cancellable(problem: &FeaProblem, cancel: &CancelToken) -> SimR
         for old in 0..nf {
             perm_rhs[inv[old]] = rhs[old];
         }
-        let x_new = linalg::solve_lower_cancellable(nf, &perm_lower, &perm_rhs, problem.solver, cancel)?;
+        let x_new =
+            linalg::solve_lower_cancellable(nf, &perm_lower, &perm_rhs, problem.solver, cancel)?;
         let mut x_old = vec![0.0; nf];
         for (new, &old) in order.iter().enumerate() {
             x_old[old] = x_new[new];
@@ -1220,5 +1221,59 @@ mod tests {
             cmp.worst_radial_over_p,
             cmp.elements_used
         );
+    }
+
+    fn coarse_cantilever(order: ElementOrder, solver: SolverKind) -> FeaProblem {
+        cantilever_rect_problem(
+            80.0, 10.0, 10.0, 40.0, 6, 2, 2, 210_000.0, 0.3, 250.0, order, solver,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn t4_assembly_cancels_mid_solve() {
+        let problem = coarse_cantilever(ElementOrder::T4, SolverKind::SkylineLdlt);
+        assert!(
+            problem.t4.len() > 16,
+            "need enough tets to check mid-assembly"
+        );
+        solve_fea_cancellable(&problem, CancelToken::never()).unwrap();
+        // Entry check plus the i=0 assembly check succeed; the next assembly check trips.
+        let token = CancelToken::cancel_after_checks(2);
+        let err = solve_fea_cancellable(&problem, &token).unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+    }
+
+    #[test]
+    fn t10_assembly_cancels_mid_solve() {
+        let problem = coarse_cantilever(ElementOrder::T10, SolverKind::PcgJacobi);
+        assert!(
+            problem.t10.len() > 8,
+            "need enough tets to check mid-assembly"
+        );
+        solve_fea_cancellable(&problem, CancelToken::never()).unwrap();
+        let token = CancelToken::cancel_after_checks(2);
+        let err = solve_fea_cancellable(&problem, &token).unwrap_err();
+        assert!(err.canceled, "{}", err.message);
+    }
+
+    #[test]
+    fn fea_cancels_from_another_thread() {
+        let problem = coarse_cantilever(ElementOrder::T10, SolverKind::SkylineLdlt);
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let worker = std::thread::spawn(move || solve_fea_cancellable(&problem, &worker_token));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        token.cancel();
+        match worker.join().expect("FEA worker panicked") {
+            Ok(_) => {
+                let again = CancelToken::new();
+                again.cancel();
+                let problem = coarse_cantilever(ElementOrder::T4, SolverKind::SkylineLdlt);
+                let err = solve_fea_cancellable(&problem, &again).unwrap_err();
+                assert!(err.canceled);
+            }
+            Err(err) => assert!(err.canceled, "{}", err.message),
+        }
     }
 }
